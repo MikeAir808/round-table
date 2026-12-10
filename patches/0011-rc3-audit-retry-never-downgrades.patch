@@ -1,0 +1,1308 @@
+From 9b8c8fee8f489b58999cc005acffc926112b7f44 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 13 Oct 2026 19:14:57 -0700
+Subject: [PATCH 11/12] rc.3: Retry never turns a complete audit partial by
+ itself
+
+A Red Team audit asked for as complete (or one answer complete) is
+checked against the answers as they are now: on the card when Retry is
+pressed, on the server before any stream starts (409 with the reason),
+in the executor before the previous result is cleared, and once more
+immediately before a request is sent. If it no longer fits in one
+request, or an answer it audits has no finished text, nothing is sent
+and nothing is cleared: the card says why and offers the choices that
+are valid then: Retry as a partial audit (1 request, cut to fit and/or
+without what is missing, labelled partial and as your choice), or a new
+audit of the same question by the same model with each answer in its
+own request (only with two or more answers).
+
+A partial audit is sent only when chosen (retry coverage 'partial'); the
+result records retriedFrom and says so, and a later Retry of it is
+checked against what was first asked for (complete again if it fits,
+otherwise blocked again). The audit action can name its question, so
+that choice audits the same question even after a newer one. The test
+that accepted the automatic partial fallback is replaced by tests that
+require zero provider requests and an unchanged result and record.
+
+Browser checks cover the card on desktop and phone (requests counted),
+and code in quotes, lists and two-line spans.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ src/app/api/turn/route.ts            |  10 +-
+ src/app/globals.css                  |   6 +
+ src/components/b/Answer.tsx          |  48 ++++-
+ src/components/b/AppB.tsx            |   2 +-
+ src/components/b/BContext.tsx        |   3 +-
+ src/hooks/useRoundTable.ts           |   4 +-
+ src/lib/client/auditView.ts          |   8 +-
+ src/lib/db/repo.ts                   |   4 +-
+ src/lib/orchestration/action-info.ts | 100 +++++++++-
+ src/lib/orchestration/audit.ts       |  54 ++++-
+ src/lib/orchestration/context.ts     |  22 ++-
+ src/lib/orchestration/execute.ts     |  59 +++++-
+ src/lib/orchestration/plan.ts        |   9 +-
+ src/lib/types.ts                     |  24 ++-
+ src/lib/validation.ts                |   3 +-
+ tests/audit-retry-api.test.ts        |  97 +++++++++
+ tests/e2e/b-audit-render.e2e.mjs     | 115 ++++++++++-
+ tests/red-team-audit.test.ts         | 282 +++++++++++++++++++++++++--
+ 18 files changed, 804 insertions(+), 46 deletions(-)
+ create mode 100644 tests/audit-retry-api.test.ts
+
+diff --git a/src/app/api/turn/route.ts b/src/app/api/turn/route.ts
+index bc50696..e1c1444 100644
+--- a/src/app/api/turn/route.ts
++++ b/src/app/api/turn/route.ts
+@@ -8,6 +8,8 @@
+  */
+ import { getDb } from '@/lib/db';
+ import { createConversation, getConversation, getMessage, getMessages } from '@/lib/db/repo';
++import { describeAuditRetry } from '@/lib/orchestration/action-info';
++import { isAudit } from '@/lib/orchestration/audit';
+ import { ConversationGoneError, retryMessage, runTurn } from '@/lib/orchestration/execute';
+ import { scrubSecrets } from '@/lib/providers/keys';
+ import { PlanError, planAction, planMessageTurn } from '@/lib/orchestration/plan';
+@@ -53,6 +55,12 @@ export async function POST(req: Request) {
+     } else {
+       const target = getMessage(db, body.messageId);
+       if (!target || target.conversationId !== conversationId) return jsonError('Message not found.', 404);
++      // A Red Team audit is checked against the answers as they are now, before anything is sent
++      // or cleared: it is sent partial only when you chose that (retryMessage checks again).
++      if (body.coverage === 'partial' && !isAudit(target)) return jsonError('Only a Red Team audit of the answers can be retried as a partial audit.');
++      const check = describeAuditRetry(target, history, settings);
++      if (check && body.coverage !== 'partial') return jsonError(check.problem, 409);
++      if (check && !check.partial.possible) return jsonError(`${check.partial.reason} Nothing was sent, and this result stays as it is.`, 409);
+     }
+   } catch (err) {
+     if (err instanceof PlanError) return jsonError(err.message);
+@@ -81,7 +89,7 @@ export async function POST(req: Request) {
+       const run = registerRun(convoId);
+       const deps = { db, settings, resolveProvider: defaultResolver, emit, signal: run.signal };
+       try {
+-        if (body.type === 'retry') await retryMessage(deps, body.messageId);
++        if (body.type === 'retry') await retryMessage(deps, body.messageId, { coverage: body.coverage });
+         else await runTurn(deps, convoId, plan!);
+       } catch (err) {
+         if (err instanceof ConversationGoneError) emit({ type: 'notice', level: 'info', text: err.message });
+diff --git a/src/app/globals.css b/src/app/globals.css
+index 7b5d52b..a027f77 100644
+--- a/src/app/globals.css
++++ b/src/app/globals.css
+@@ -351,6 +351,12 @@ body {
+ .b-tcard.chair { border-color: rgb(220 191 125 / 0.45); background: rgb(220 191 125 / 0.05); }
+ .b-tcard.audit { grid-column: 1 / -1; }
+ .b-tcard.audit .act .b-btn { white-space: normal; text-align: left; padding-block: 8px; }
++/* rc.3: a Retry of an audit that can no longer be sent complete: why, and the choices */
++.b-retrychoices { display: flex; flex-direction: column; gap: 8px; flex: 1 1 100%; min-width: 0; }
++.b-retrychoices .act { display: flex; flex-wrap: wrap; gap: 8px; }
++.b-retrychoices .act .b-btn { white-space: normal; text-align: left; padding-block: 8px; max-width: 100%; }
++.b-retrychoices .w { font-size: 13px; color: var(--color-ink-soft); }
++.b-retrypreview { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; }
+ .b-auditlist { list-style: disc; padding-left: 1.2em; display: flex; flex-direction: column; gap: 2px; }
+ .b-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 4px; color: var(--color-ink); cursor: pointer; }
+ .b-check input { margin-top: 3px; accent-color: var(--color-gold); }
+diff --git a/src/components/b/Answer.tsx b/src/components/b/Answer.tsx
+index 009d8f3..15541e5 100644
+--- a/src/components/b/Answer.tsx
++++ b/src/components/b/Answer.tsx
+@@ -17,7 +17,7 @@ import { CHAIRMAN_BUDGET_CHARS, NEARBY_WINDOW } from '@/lib/orchestration/contex
+ import { auditCoverage } from '@/lib/client/auditView';
+ import { clockTime, fullTime, isInFlight, MODE_LABEL } from '@/lib/client/view';
+ import { getParticipant } from '@/lib/council/defaults';
+-import { BUSY_REASON, describeResponseActions, type ResponseActionItem } from '@/lib/orchestration/action-info';
++import { BUSY_REASON, describeAuditRetry, describeResponseActions, type AuditRetryDescription, type ResponseActionItem } from '@/lib/orchestration/action-info';
+ import { isUsable } from '@/lib/orchestration/references';
+ import { keepNotice } from '@/lib/client/notices';
+ import { previewRecipients, typedRecipients } from '@/lib/orchestration/recipients';
+@@ -71,12 +71,14 @@ function Failure({ message, stopped = false }: { message: Message; stopped?: boo
+ 
+ /** Retry one answer: 1 request, with the paid-API warning beside the button when it applies. */
+ export function RetryControl({ message }: { message: Message }) {
+-  const { settings, mockMode, busy, retry } = useB();
++  const { settings, messages, mockMode, busy, retry } = useB();
+   const seat = getParticipant(settings, message.participantId);
+   const unavailable = seat ? (settings.unavailable?.[seat.id] ?? (!seat.enabled ? 'Switched off in Settings.' : null)) : 'This model is no longer in your settings.';
+   // The server refuses to turn a plan answer into a paid one on Retry; say so here instead of offering it.
+   const wouldTurnPaid = !mockMode && seat?.billing === 'api' && message.billing === 'plan';
+   const paid = seat ? paidWarning([seat.id], settings, mockMode) : null;
++  // A Red Team audit is checked against the answers as they are now, before anything is sent (rc.3).
++  const audit = useMemo(() => describeAuditRetry(message, messages, settings), [message, messages, settings]);
+   const ids = useId();
+   if (!message.job) return null;
+   const reason = busy ? BUSY_REASON : unavailable ? `${seatLabel(seat?.displayName ?? '')} can't be retried right now: ${unavailable}` : null;
+@@ -87,6 +89,7 @@ export function RetryControl({ message }: { message: Message }) {
+       </span>
+     );
+   }
++  if (audit && !reason) return <AuditRetryChoices message={message} audit={audit} paid={paid} />;
+   return (
+     <span style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 220px', alignItems: 'flex-start' }}>
+       <button
+@@ -106,6 +109,47 @@ export function RetryControl({ message }: { message: Message }) {
+   );
+ }
+ 
++/**
++ * A Retry of an audit that can no longer be sent as it was asked for (complete): why, and the
++ * choices. Nothing is sent until you pick one; until then the result and its record stay.
++ */
++function AuditRetryChoices({ message, audit, paid }: { message: Message; audit: AuditRetryDescription; paid: string | null }) {
++  const { settings, retry, act } = useB();
++  const ids = useId();
++  const describedBy = [`${ids}-why`, paid ? `${ids}-p` : null].filter(Boolean).join(' ');
++  return (
++    <div className="b-retrychoices">
++      <Note warn id={`${ids}-why`}>
++        <span>
++          <b>Can&apos;t retry it as it was.</b> {shownText(audit.problem, settings)}
++          {audit.partial.possible && (
++            <span className="b-retrypreview">
++              {audit.partial.lines.map((l) => (
++                <span key={l}>{shownText(l, settings)}</span>
++              ))}
++            </span>
++          )}
++        </span>
++      </Note>
++      <PaidNote text={paid} small id={`${ids}-p`} />
++      <div className="act">
++        {audit.partial.possible && (
++          <button type="button" className="b-btn line sm" aria-describedby={describedBy} onClick={() => retry(message, { coverage: 'partial' })}>
++            {shownText(audit.partial.button, settings)}
++          </button>
++        )}
++        {audit.separate.possible && audit.separate.action && (
++          <button type="button" className="b-btn line sm" aria-describedby={describedBy} onClick={() => act(audit.separate.action!)}>
++            Audit each answer separately instead ({requestsText(audit.separate.requests)}, each complete
++            {audit.separate.leavesOutCritiques ? ', without the earlier critiques' : ''}; this result stays)
++          </button>
++        )}
++      </div>
++      {!audit.partial.possible && audit.partial.reason && <span className="w">{shownText(audit.partial.reason, settings)}</span>}
++    </div>
++  );
++}
++
+ /** What this answer was: who, when, how it was paid for, and what was sent to the model, as recorded at the time. */
+ export function AnswerDetails({ message }: { message: Message }) {
+   const { messagesById } = useB();
+diff --git a/src/components/b/AppB.tsx b/src/components/b/AppB.tsx
+index 3912623..1bb5f25 100644
+--- a/src/components/b/AppB.tsx
++++ b/src/components/b/AppB.tsx
+@@ -217,7 +217,7 @@ export function AppB() {
+       },
+       followUp: (target: Message, text: string) => runAndShow('followups', () => rt.send(text, { parentMessageId: target.id })),
+       act: (action) => runAndShow('combine', () => rt.act(action)),
+-      retry: (m: Message) => rt.retry(m.id),
++      retry: (m: Message, opts?: { coverage?: 'partial' }) => rt.retry(m.id, opts),
+       stop: rt.stop,
+       openSettings: (opener?: HTMLElement | null) => {
+         const active = document.activeElement;
+diff --git a/src/components/b/BContext.tsx b/src/components/b/BContext.tsx
+index 27f1815..8576d32 100644
+--- a/src/components/b/BContext.tsx
++++ b/src/components/b/BContext.tsx
+@@ -23,7 +23,8 @@ export interface BContextValue {
+   stopConversation: (id: string) => void;
+   followUp: (target: Message, text: string) => Promise<void> | void;
+   act: (action: CouncilAction) => Promise<void> | void;
+-  retry: (message: Message) => Promise<void> | void;
++  /** Retry one answer; a Red Team audit can be retried as a partial audit only when you choose that. */
++  retry: (message: Message, opts?: { coverage?: 'partial' }) => Promise<void> | void;
+   stop: () => void;
+   openSettings: (opener?: HTMLElement | null) => void;
+   notify: (level: 'info' | 'warning' | 'error', text: string) => void;
+diff --git a/src/hooks/useRoundTable.ts b/src/hooks/useRoundTable.ts
+index 5f86b4a..446277c 100644
+--- a/src/hooks/useRoundTable.ts
++++ b/src/hooks/useRoundTable.ts
+@@ -269,9 +269,9 @@ export function useRoundTable() {
+   );
+ 
+   const retry = useCallback(
+-    (messageId: string) => {
++    (messageId: string, opts: { coverage?: 'partial' } = {}) => {
+       if (!activeIdRef.current) return;
+-      return runTurn({ type: 'retry', conversationId: activeIdRef.current, messageId });
++      return runTurn({ type: 'retry', conversationId: activeIdRef.current, messageId, ...(opts.coverage ? { coverage: opts.coverage } : {}) });
+     },
+     [runTurn],
+   );
+diff --git a/src/lib/client/auditView.ts b/src/lib/client/auditView.ts
+index fffc131..a16f5b7 100644
+--- a/src/lib/client/auditView.ts
++++ b/src/lib/client/auditView.ts
+@@ -23,10 +23,11 @@ export function auditCoverage(m: Message, byId: Map<string, Message>): AuditCove
+   const a = m.job.audit;
+   const name = (id: string) => {
+     const x = byId.get(id);
+-    return x ? (x.authorType === 'user' ? 'your question' : `${x.displayName ?? 'a model'}'s answer`) : 'a message';
++    return x ? (x.authorType === 'user' ? (id === a.questionId ? 'your question' : 'your later message') : `${x.displayName ?? 'a model'}'s answer`) : 'a message';
+   };
+   const lines: string[] = [];
+-  if (a.coverage === 'separate') lines.push(`One answer per request: this one audited ${a.answerIds.map(name).join(' and ')}.`);
++  if (a.coverage === 'separate' || a.retriedFrom === 'separate') lines.push(`One answer per request: this one audited ${a.answerIds.map(name).join(' and ')}.`);
++
+   if (a.critiqueIds.length) {
+     lines.push(`Included ${a.critiqueIds.length === 1 ? 'an earlier critique' : `${a.critiqueIds.length} earlier critiques`}, labelled as such: this audit is not independent of ${a.critiqueIds.length === 1 ? 'it' : 'them'}.`);
+   } else if (a.priorAudits > 0) {
+@@ -59,5 +60,8 @@ export function auditCoverage(m: Message, byId: Map<string, Message>): AuditCove
+     ...absent.map((id) => `${name(id)}: not sent`),
+   ];
+   lines.unshift(`Partial: ${parts.join('; ')}. The rest was not audited.`);
++  if (a.retriedFrom) {
++    lines.splice(1, 0, `Retried as a partial audit, as you chose. It was asked for as ${a.retriedFrom === 'separate' ? 'a complete audit of this answer' : 'a complete audit'}, which by then could no longer be sent.`);
++  }
+   return { state: 'partial', label: 'Partial Red Team audit', lines };
+ }
+diff --git a/src/lib/db/repo.ts b/src/lib/db/repo.ts
+index b2fef3d..d638d39 100644
+--- a/src/lib/db/repo.ts
++++ b/src/lib/db/repo.ts
+@@ -231,6 +231,7 @@ export type MessagePatch = Partial<
+     | 'displayName'
+     | 'billing'
+     | 'contextReport'
++    | 'job'
+   >
+ >;
+ 
+@@ -248,6 +249,7 @@ const COLUMN: Record<keyof MessagePatch, string> = {
+   displayName: 'display_name',
+   billing: 'billing',
+   contextReport: 'context_report',
++  job: 'job',
+ };
+ 
+ /**
+@@ -262,7 +264,7 @@ export function updateMessage(db: DB, id: string, patch: MessagePatch): Message
+     for (const k of keys) {
+       const v = patch[k];
+       values[k] =
+-        k === 'usage' || k === 'contextMessageIds' || k === 'contextReport' ? (v == null ? null : JSON.stringify(v)) : ((v ?? null) as string | number | null);
++        k === 'usage' || k === 'contextMessageIds' || k === 'contextReport' || k === 'job' ? (v == null ? null : JSON.stringify(v)) : ((v ?? null) as string | number | null);
+     }
+     db.prepare(`UPDATE messages SET ${sets} WHERE id = @id`).run(values);
+   }
+diff --git a/src/lib/orchestration/action-info.ts b/src/lib/orchestration/action-info.ts
+index 5f0d062..96b244c 100644
+--- a/src/lib/orchestration/action-info.ts
++++ b/src/lib/orchestration/action-info.ts
+@@ -6,7 +6,7 @@
+  */
+ import { getParticipant } from '../council/defaults';
+ import type { AuditCoverage, CouncilAction, CouncilSettings, Message, TurnPlan } from '../types';
+-import { AUDIT_BUDGET_CHARS, auditFit, auditMaterial, cutLevel } from './audit';
++import { AUDIT_BUDGET_CHARS, auditFit, auditMaterial, cutLevel, isAudit, recheckAudit, type AuditGap } from './audit';
+ import { findAnchor, planAction, PlanError } from './plan';
+ 
+ export type CouncilActionKey = 'synthesize' | 'debate' | 'consensus' | 'redteam' | 'verdict';
+@@ -280,6 +280,104 @@ export function describeAudit(messages: Message[], settings: CouncilSettings, bu
+   };
+ }
+ 
++// ---------------------------------------------------------------------------
++// Retrying an audit (1.5.0-rc.3)
++// ---------------------------------------------------------------------------
++
++export interface AuditRetryDescription {
++  /** Why it can't be sent as it was asked for (complete, or one answer complete). */
++  why: string;
++  /** `why`, plus that nothing was sent and the result is kept: shown instead of a plain Retry. */
++  problem: string;
++  /** Retry this one request as a partial audit (cut to fit and/or without what is missing), labelled partial. Only when you choose it. */
++  partial: { possible: boolean; button: string; lines: string[]; reason: string | null };
++  /** Instead: a new audit of the same question by the same model, one answer per request, each complete. */
++  separate: { possible: boolean; requests: number; action: CouncilAction | null; leavesOutCritiques: boolean };
++}
++
++/**
++ * Null when a Retry of this audit can be sent as it was asked for. Otherwise why not, and the
++ * choices: a Retry never quietly turns a complete audit into a partial one. Checked on the
++ * card before anything is sent, and again by the server (route and executor) before the
++ * previous result is cleared. An audit you chose to send partial on an earlier Retry is
++ * checked against what it was first asked for.
++ */
++export function describeAuditRetry(message: Message, messages: Message[], settings: CouncilSettings): AuditRetryDescription | null {
++  const a = message.job?.audit;
++  if (!a || !isAudit(message)) return null;
++  const asked = a.retriedFrom ?? a.coverage;
++  if (asked === 'partial') return null; // a partial audit chosen from the start is cut to fit, and labelled from what is sent
++  const byId = new Map(messages.map((m) => [m.id, m]));
++  const r = recheckAudit(a, byId, message.id);
++  if (r.complete) return null;
++  const n = (x: number) => x.toLocaleString('en-US');
++  const seatName = (m: Message) => getParticipant(settings, m.participantId)?.displayName ?? m.displayName ?? 'A model';
++  const name = (id: string) => {
++    if (id === a.questionId) return 'Your question';
++    if (a.evidenceIds.includes(id)) return 'Your later message';
++    const m = byId.get(id);
++    if (!m) return a.answerIds.includes(id) ? 'An answer' : 'An earlier critique';
++    return a.answerIds.includes(id) ? `${seatName(m)}'s answer` : `${seatName(m)}'s earlier ${m.mode === 'critique' ? 'critique' : m.mode === 'review' ? 'Chairman review' : 'Red Team result'}`;
++  };
++  const lower = (x: string) => x.replace(/^(Your|An) /, (w) => w.toLowerCase());
++  const recorded = new Map((message.contextReport?.items ?? []).map((i) => [i.id, i.total]));
++  const what = asked === 'separate' ? 'a complete audit of this answer' : 'a complete audit';
++  const sentences: string[] = [];
++  const running = r.gaps.filter((g) => g.why === 'running');
++  const failed = r.gaps.filter((g) => g.why === 'failed');
++  const gone = r.gaps.filter((g) => g.why === 'gone');
++  const names = (gs: AuditGap[]) => listOf(gs.map((g, i) => (i ? lower(name(g.id)) : name(g.id))));
++  if (running.length) sentences.push(`${names(running)} ${running.length === 1 ? 'is' : 'are'} being written right now. Retry this audit once ${running.length === 1 ? 'it has' : 'they have'} finished.`);
++  if (failed.length) {
++    sentences.push(
++      `${names(failed)} ${failed.length === 1 ? 'has' : 'have'} no finished text now (${failed.length === 1 ? 'it' : 'they'} failed or ${failed.length === 1 ? 'was' : 'were'} stopped when retried), so this can't be sent as ${what} again.`,
++    );
++  }
++  if (gone.length) sentences.push(`${names(gone)} ${gone.length === 1 ? 'is' : 'are'} no longer in this conversation, so this can't be sent as ${what} again.`);
++  if (r.cut !== null) {
++    const grown = r.sizes.filter((x) => recorded.has(x.id) && x.chars > recorded.get(x.id)!);
++    const changed = grown.length
++      ? `Since this audit was sent, ${listOf(grown.map((x) => `${lower(name(x.id))} has grown to ${n(x.chars)} characters (it was ${n(recorded.get(x.id)!)})`))}. `
++      : '';
++    sentences.push(
++      `${changed}${capitalise(`with everything in full, this request would carry about ${n(Math.round(r.total / 1000) * 1000)} characters, and one request carries up to about ${n(r.budget)}, so it can't be sent as ${what}.`)}`,
++    );
++  }
++  const why = sentences.join(' ');
++  const answersLeft = r.sizes.filter((x) => a.answerIds.includes(x.id)).length;
++  const cuts = r.cut === null ? [] : r.sizes.filter((x) => x.chars > r.cut!).map((x) => `${lower(name(x.id))}: first ${n(r.cut!)} of ${n(x.chars)} characters`);
++  const left = [...failed, ...gone];
++  const partialLines = [
++    ...(cuts.length ? [`A partial audit would send ${listOf(cuts)}.`] : []),
++    ...(left.length ? [`${names(left)} would be left out.`] : []),
++    'Everything else in full. It is labelled partial.',
++  ];
++  const partialReason = running.length
++    ? `Wait until ${lower(names(running))} ${running.length === 1 ? 'has' : 'have'} finished.`
++    : answersLeft === 0
++      ? 'No answer it audits has finished text now, so there is nothing to audit.'
++      : !r.sizes.some((x) => x.id === a.questionId)
++        ? 'The question is no longer in this conversation.'
++        : null;
++  const button = cuts.length
++    ? `Retry as a partial audit (1 request, cut to fit${left.length ? `, without ${lower(names(left))}` : ''}, labelled partial; replaces this result)`
++    : `Retry without ${lower(names(left))} (1 request, labelled partial; replaces this result)`;
++  // One answer per request, by the same model, on the same question: a new audit (this result stays). Only with two or more answers.
++  const seat = message.job!.participantId;
++  const action: CouncilAction = { kind: 'redteam', target: 'answers', coverage: 'separate', participantIds: [seat], questionId: a.questionId };
++  const sep = asked === 'complete' && !running.length ? describePlan(action, messages, settings) : null;
++  const sepOk = !!sep?.ok && sep.plan.stages.length >= 2;
++  return {
++    why,
++    problem: `${why} Nothing was sent, and this result stays as it is.`,
++    partial: { possible: !partialReason, button, lines: partialReason ? [] : partialLines, reason: partialReason },
++    separate: { possible: sepOk, requests: sepOk ? sep!.requests : 0, action: sepOk ? action : null, leavesOutCritiques: a.critiqueIds.length > 0 },
++  };
++}
++
++const listOf = (xs: string[]) => (xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
++const capitalise = (x: string) => x.charAt(0).toUpperCase() + x.slice(1);
++
+ /** "1 request" / "3 requests" */
+ export function requestsText(n: number): string {
+   return `${n} request${n === 1 ? '' : 's'}`;
+diff --git a/src/lib/orchestration/audit.ts b/src/lib/orchestration/audit.ts
+index 8e310cf..7982e36 100644
+--- a/src/lib/orchestration/audit.ts
++++ b/src/lib/orchestration/audit.ts
+@@ -20,7 +20,7 @@
+  * Pure: the screens, the planner, the context builder and the tests share it.
+  */
+ import { groupQuestions, isQuestion } from '../client/questions';
+-import type { Message } from '../types';
++import type { AuditJob, Message } from '../types';
+ import { isUsable } from './references';
+ 
+ /**
+@@ -122,3 +122,55 @@ export function cutLevel(sizes: number[], budget: number, overhead = AUDIT_OVERH
+   }
+   return null;
+ }
++
++/**
++ * What one stored audit request carries if it is sent now: the messages it lists, with their
++ * current text (an answer replaced by Retry since has its new text). The context builder sends
++ * exactly these, and the Retry checks below measure exactly these.
++ */
++export function auditJobParts(a: AuditJob, byId: Map<string, Message>, selfId: string | null) {
++  const question = byId.get(a.questionId) ?? null;
++  const evidence = a.evidenceIds.map((id) => byId.get(id)).filter((m): m is Message => !!m && m.authorType === 'user' && !!m.content.trim());
++  const answers = a.answerIds.map((id) => byId.get(id)).filter((m): m is Message => !!m && m.id !== selfId && isUsable(m));
++  const critiques = a.critiqueIds.map((id) => byId.get(id)).filter((m): m is Message => !!m && m.id !== selfId && isUsable(m));
++  return { question, evidence, answers, critiques, all: [...(question ? [question] : []), ...evidence, ...answers, ...critiques] };
++}
++
++/** Why a listed answer or critique can't be sent now. */
++export type AuditGap = { id: string; why: 'running' | 'failed' | 'gone' };
++
++export interface AuditRecheck {
++  /** Everything listed is available and fits in one request, so it can be sent in full. */
++  complete: boolean;
++  /** Characters one request would carry with everything in full (labels included). */
++  total: number;
++  budget: number;
++  /** The per-message cut a partial audit would apply, or null when nothing needs cutting. */
++  cut: number | null;
++  /** Listed messages (the question, your later messages, answers, critiques) that can't be sent now. */
++  gaps: AuditGap[];
++  /** The listed messages that would be sent, with their current length. */
++  sizes: { id: string; chars: number }[];
++}
++
++/**
++ * Can this stored audit request still be sent as it was planned, complete? Checked when you
++ * press Retry and again on the server before anything is sent or cleared (1.5.0-rc.3).
++ */
++export function recheckAudit(a: AuditJob, byId: Map<string, Message>, selfId: string | null): AuditRecheck {
++  const parts = auditJobParts(a, byId, selfId);
++  const sizes = parts.all.map((m) => ({ id: m.id, chars: size(m) }));
++  const cut = cutLevel(
++    sizes.map((x) => x.chars),
++    a.budgetChars,
++  );
++  const sent = new Set(parts.all.map((m) => m.id));
++  const gaps: AuditGap[] = [a.questionId, ...a.evidenceIds, ...a.answerIds, ...a.critiqueIds]
++    .filter((id) => !sent.has(id) && id !== selfId)
++    .map((id) => {
++      const m = byId.get(id);
++      return { id, why: !m || m.authorType === 'user' ? 'gone' : m.status === 'waiting' || m.status === 'thinking' || m.status === 'responding' ? 'running' : 'failed' };
++    });
++  const total = sizes.reduce((n, x) => n + x.chars + AUDIT_OVERHEAD_CHARS, 0);
++  return { complete: cut === null && gaps.length === 0, total, budget: a.budgetChars, cut, gaps, sizes };
++}
+diff --git a/src/lib/orchestration/context.ts b/src/lib/orchestration/context.ts
+index aee387f..6f8a556 100644
+--- a/src/lib/orchestration/context.ts
++++ b/src/lib/orchestration/context.ts
+@@ -21,7 +21,7 @@ import { displayNameOf, getChairman, getParticipant, isCallable } from '../counc
+ import { getCatalogEntry } from '../providers/catalog';
+ import { requestHeading, systemPrompt, taskFor, type SeatInfo } from '../prompts/templates';
+ import type { CouncilSettings, JobSpec, Message } from '../types';
+-import { cutLevel, isAudit } from './audit';
++import { auditJobParts, cutLevel, isAudit } from './audit';
+ import { isUsable } from './references';
+ 
+ export const NEARBY_WINDOW = 10;
+@@ -201,13 +201,10 @@ export function buildContext(input: ContextInput): BuiltContext {
+   } else if (job.mode === 'redteam' && job.audit) {
+     // ---- Red Team audit: the question, your added information and the original answers, in full ----
+     const a = job.audit;
+-    const question = byId.get(a.questionId);
+-    const evidence = a.evidenceIds.map((id) => byId.get(id)).filter((m): m is Message => !!m && m.authorType === 'user' && !!m.content.trim());
+-    const answers = a.answerIds.map((id) => byId.get(id)).filter((m): m is Message => !!m && m.id !== selfMessageId && isUsable(m));
+-    const critiques = a.critiqueIds.map((id) => byId.get(id)).filter((m): m is Message => !!m && m.id !== selfMessageId && isUsable(m));
+-    const all = [...(question ? [question] : []), ...evidence, ...answers, ...critiques];
+-    // Never more than one request can carry: only a partial audit (or a Retry after an answer
+-    // grew) is cut, and then the cuts are marked in the text and recorded.
++    const { question, evidence, answers, critiques, all } = auditJobParts(a, byId, selfMessageId);
++    // Never more than one request can carry. Only a partial audit you chose is cut; the cuts are
++    // marked in the text and recorded. (A complete or one-answer audit that no longer fits, or has
++    // lost an answer, is stopped before it is sent: recheckAudit in execute.ts.)
+     const level = cutLevel(all.map((m) => m.content.trim().length), a.budgetChars);
+     const cap = level ?? Number.POSITIVE_INFINITY;
+     auditCut = level !== null;
+@@ -232,7 +229,7 @@ export function buildContext(input: ContextInput): BuiltContext {
+     }
+     for (const m of all) included.add(m.id);
+     materialAuthors = answers.map((m) => m.displayName ?? displayNameOf(settings, m.participantId));
+-    auditInfo = { answers: answers.length, critiques: critiques.length, coverage: a.coverage };
++    auditInfo = { answers: answers.length, critiques: critiques.length, coverage: a.retriedFrom === 'separate' ? 'separate' : a.coverage };
+   } else {
+     // ---- Everyone else: nearby window + parent chain + referenced (up to REFERENCE_CHARS each)
+     const materialIds = new Set(referenced.map((m) => m.id));
+@@ -293,7 +290,12 @@ export function buildContext(input: ContextInput): BuiltContext {
+   sections.push(`## Your task\n${taskFor({ job, selfName: self.name, materialAuthors, fromName, toName, missingNames, hasAnchor: !!anchor, audit: auditInfo && { ...auditInfo, cut: auditCut } })}`);
+ 
+   const heading = requestHeading(job, self.name);
+-  const requestText = job.instruction.trim();
++  // A partial Retry you chose of an audit asked for as complete: the request says what is sent now.
++  const requestText = (
++    job.audit?.retriedFrom && job.audit.coverage === 'partial'
++      ? job.instruction.replace(/\((complete|each answer in its own request, complete);/, '(partial: cut to fit, chosen on Retry;')
++      : job.instruction
++  ).trim();
+   if (heading && requestText) sections.push(`## ${heading}\n${requestText}`);
+   if (requestMessage) {
+     included.add(requestMessage.id);
+diff --git a/src/lib/orchestration/execute.ts b/src/lib/orchestration/execute.ts
+index adb23fb..9667303 100644
+--- a/src/lib/orchestration/execute.ts
++++ b/src/lib/orchestration/execute.ts
+@@ -22,6 +22,8 @@ import { billingOf, type ProviderResolver } from '../providers/registry';
+ import type { ContextReport, CouncilSettings, JobSpec, Message, ParticipantConfig, TurnEvent, TurnPlan } from '../types';
+ import { estimateCostUsd } from '../usage';
+ import { textFingerprint } from '../fingerprint';
++import { describeAuditRetry } from './action-info';
++import { recheckAudit } from './audit';
+ import { buildContext, type BuiltContext } from './context';
+ import { THIS_REQUEST } from './plan';
+ import { DEFAULT_TITLE, titleFromText } from './titles';
+@@ -48,6 +50,13 @@ function modelLabelFor(p: ParticipantConfig): string {
+   return p.billing === 'api' ? p.modelId : p.planModel || 'automatic';
+ }
+ 
++/**
++ * Thrown when a Retry of a Red Team audit can't be sent as it was asked for (complete, or one
++ * answer complete), before anything is sent or cleared. The message says why; the card offers
++ * the choices (a partial audit, or each answer separately).
++ */
++export class AuditRetryBlockedError extends Error {}
++
+ /** Thrown when a turn targets a conversation that no longer exists. */
+ export class ConversationGoneError extends Error {
+   constructor() {
+@@ -126,11 +135,19 @@ export async function runTurn(deps: ExecuteDeps, conversationId: string, plan: T
+   return userMessage;
+ }
+ 
+-/** Re-run a single failed/cancelled (or finished) model message with its original job. */
+-export async function retryMessage(deps: ExecuteDeps, messageId: string): Promise<Message | null> {
++/**
++ * Re-run a single failed/cancelled (or finished) model message with its original job.
++ *
++ * A Red Team audit asked for as complete (or one answer complete) is first checked against the
++ * answers as they are now: if it no longer fits in one request, or an answer it audits has no
++ * finished text, nothing is sent and nothing is cleared (AuditRetryBlockedError). It is sent as
++ * a partial audit only when you choose that (`coverage: 'partial'`).
++ */
++export async function retryMessage(deps: ExecuteDeps, messageId: string, opts: { coverage?: 'partial' } = {}): Promise<Message | null> {
+   const { db, emit } = deps;
+   const msg = getMessage(db, messageId);
+   if (!msg || msg.authorType !== 'model' || !msg.job) throw new Error('Only model responses can be retried.');
++  const job = auditJobForRetry(deps, msg, opts.coverage);
+   if (msg.status === 'waiting' || msg.status === 'thinking' || msg.status === 'responding') {
+     throw new Error('This response is still running.');
+   }
+@@ -146,6 +163,7 @@ export async function retryMessage(deps: ExecuteDeps, messageId: string): Promis
+     );
+   }
+   const reset = updateMessage(db, messageId, {
++    ...(job !== msg.job ? { job } : {}),
+     content: '',
+     status: 'waiting',
+     error: null,
+@@ -164,7 +182,29 @@ export async function retryMessage(deps: ExecuteDeps, messageId: string): Promis
+   if (!reset) throw new ConversationGoneError();
+   emit({ type: 'message', message: reset });
+   const request = msg.requestMessageId ? getMessage(db, msg.requestMessageId) : null;
+-  return runJob(deps, reset, msg.job, request);
++  return runJob(deps, reset, job, request);
++}
++
++/**
++ * The job a Retry sends. An audit is checked against what it was asked for (complete, or one
++ * answer complete), also when you chose a partial audit on an earlier Retry: if that fits again,
++ * it is sent as asked; if not, it is sent partial only when you choose that now.
++ */
++function auditJobForRetry(deps: ExecuteDeps, msg: Message, coverage: 'partial' | undefined): JobSpec {
++  const job = msg.job!;
++  if (coverage === 'partial' && !job.audit) throw new Error('Only a Red Team audit of the answers can be retried as a partial audit.');
++  const a = job.audit;
++  if (!a || (a.coverage === 'partial' && !a.retriedFrom)) return job; // a partial audit chosen from the start: cut to fit, as before
++  const check = describeAuditRetry(msg, getMessages(deps.db, msg.conversationId), deps.settings);
++  if (!check) {
++    // It fits as asked: sent as asked (a partial choice then changes nothing).
++    if (!a.retriedFrom) return job;
++    const { retriedFrom, ...rest } = a;
++    return { ...job, audit: { ...rest, coverage: retriedFrom } };
++  }
++  if (coverage !== 'partial') throw new AuditRetryBlockedError(check.problem);
++  if (!check.partial.possible) throw new AuditRetryBlockedError(`${check.partial.reason} Nothing was sent, and this result stays as it is.`);
++  return { ...job, audit: { ...a, coverage: 'partial', retriedFrom: a.retriedFrom ?? (a.coverage === 'separate' ? 'separate' : 'complete') } };
+ }
+ 
+ function createPlaceholder(deps: ExecuteDeps, conversationId: string, job: JobSpec, request: Message, roundId: string): Message {
+@@ -258,6 +298,19 @@ async function runJob(deps: ExecuteDeps, message: Message, job: JobSpec, request
+     try {
+       const provider = deps.resolveProvider(participant);
+       const history = getMessages(db, message.conversationId);
++      // Immediately before sending: an audit asked for as complete is sent only if it still is.
++      if (job.audit && job.audit.coverage !== 'partial' && !recheckAudit(job.audit, new Map(history.map((m) => [m.id, m])), message.id).complete) {
++        const check = describeAuditRetry({ ...message, job }, history, settings);
++        const stopped = update({
++          content: '',
++          status: 'error',
++          error: `Not sent. ${check?.why ?? 'This audit can no longer be sent complete.'}`,
++          completedAt: new Date().toISOString(),
++          contextReport: null,
++        });
++        emitMessage(stopped);
++        return stopped;
++      }
+       const ctx = buildContext({
+         job,
+         messages: history,
+diff --git a/src/lib/orchestration/plan.ts b/src/lib/orchestration/plan.ts
+index 5ab2d8c..a04ec36 100644
+--- a/src/lib/orchestration/plan.ts
++++ b/src/lib/orchestration/plan.ts
+@@ -18,6 +18,7 @@ import type {
+   TurnPlan,
+ } from '../types';
+ import { AUDIT_BUDGET_CHARS, auditFit, auditMaterial } from './audit';
++import { isQuestion } from '../client/questions';
+ import { parseMentions, resolveRouting } from './mentions';
+ import { isUsable, resolveReferences } from './references';
+ 
+@@ -383,7 +384,13 @@ export function planAction(action: CouncilAction, messages: Message[], settings:
+     }
+ 
+     case 'redteam': {
+-      if (action.target === 'answers') return planAudit(action, messages, settings, anchor);
++      if (action.target === 'answers') {
++        // A named question (offered when a Retry of an older audit can't be sent complete), else the newest.
++        if (!action.questionId) return planAudit(action, messages, settings, anchor);
++        const question = byId.get(action.questionId);
++        if (!question || !isQuestion(question)) throw new PlanError('That question is not in this conversation.');
++        return planAudit(action, messages, settings, question);
++      }
+       let targetMsg: Message | null = null;
+       let refs: string[] = [];
+       if (action.target === 'message') {
+diff --git a/src/lib/types.ts b/src/lib/types.ts
+index efc3cb8..e8649d1 100644
+--- a/src/lib/types.ts
++++ b/src/lib/types.ts
+@@ -331,6 +331,12 @@ export interface AuditJob {
+   priorAudits: number;
+   /** The characters one request may carry (question, answers and critiques together). */
+   budgetChars: number;
++  /**
++   * Set when you chose, on Retry, to send a complete (or one-answer) audit as a partial one,
++   * because it could no longer be sent complete (1.5.0-rc.3): the coverage it was asked for.
++   * A Retry never makes that change by itself.
++   */
++  retriedFrom?: 'complete' | 'separate';
+ }
+ 
+ export interface JobSpec {
+@@ -388,7 +394,15 @@ export type CouncilAction =
+    * material that doesn't fit in one request is handled: never cut ('complete', the default),
+    * one complete answer per request ('separate'), or cut to fit and labelled partial ('partial').
+    */
+-  | { kind: 'redteam'; target: 'answers'; critiques?: boolean; coverage?: AuditCoverage; participantIds?: string[] }
++  | {
++      kind: 'redteam';
++      target: 'answers';
++      critiques?: boolean;
++      coverage?: AuditCoverage;
++      participantIds?: string[];
++      /** The question to audit; the newest one when left out. */
++      questionId?: string;
++    }
+   | { kind: 'critique'; messageId: string; participantIds: string[] }
+   | { kind: 'chairman_review'; messageId: string };
+ 
+@@ -403,7 +417,13 @@ export type TurnRequest =
+       newRound?: boolean;
+     }
+   | { type: 'action'; conversationId: string; action: CouncilAction }
+-  | { type: 'retry'; conversationId: string; messageId: string };
++  | {
++      type: 'retry';
++      conversationId: string;
++      messageId: string;
++      /** Red Team audits only: you chose to send this Retry as a partial audit (cut to fit, labelled partial). */
++      coverage?: 'partial';
++    };
+ 
+ /** Events streamed (as NDJSON) from the turn endpoint to the client. */
+ export type TurnEvent =
+diff --git a/src/lib/validation.ts b/src/lib/validation.ts
+index 491dfd9..6f80bf1 100644
+--- a/src/lib/validation.ts
++++ b/src/lib/validation.ts
+@@ -19,6 +19,7 @@ const action = z.discriminatedUnion('kind', [
+     participantIds: z.array(id).max(20).optional(),
+     critiques: z.boolean().optional(),
+     coverage: z.enum(['complete', 'separate', 'partial']).optional(),
++    questionId: id.optional(),
+   }),
+   z.object({ kind: z.literal('critique'), messageId: id, participantIds: z.array(id).min(1).max(20) }),
+   z.object({ kind: z.literal('chairman_review'), messageId: id }),
+@@ -34,7 +35,7 @@ export const turnRequestSchema = z.discriminatedUnion('type', [
+     newRound: z.boolean().optional(),
+   }),
+   z.object({ type: z.literal('action'), conversationId: id, action }),
+-  z.object({ type: z.literal('retry'), conversationId: id, messageId: id }),
++  z.object({ type: z.literal('retry'), conversationId: id, messageId: id, coverage: z.literal('partial').optional() }),
+ ]);
+ 
+ const effort = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+diff --git a/tests/audit-retry-api.test.ts b/tests/audit-retry-api.test.ts
+new file mode 100644
+index 0000000..2495aa3
+--- /dev/null
++++ b/tests/audit-retry-api.test.ts
+@@ -0,0 +1,97 @@
++/**
++ * 1.5.0-rc.3: Retry of a Red Team audit, through the API (POST /api/turn),
++ * with simulated models (mock mode) and a throwaway data folder.
++ *
++ * A complete audit whose answers have since grown past one request's limit is
++ * refused before any stream starts: nothing is sent, nothing is cleared. It is
++ * sent as a partial audit only when the request says so (`coverage: 'partial'`).
++ */
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { getMessages, updateMessage } from '../src/lib/db/repo';
++import type { Message, TurnEvent } from '../src/lib/types';
++
++const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'round-table-audit-retry-'));
++const HOST = 'localhost:3000';
++let turn: typeof import('../src/app/api/turn/route');
++let getDb: typeof import('../src/lib/db').getDb;
++
++beforeAll(async () => {
++  process.env.ROUND_TABLE_DATA_DIR = DATA_DIR;
++  process.env.ROUND_TABLE_MOCK = '1';
++  process.env.ROUND_TABLE_MOCK_SPEED = '200';
++  for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'XAI_API_KEY']) delete process.env[k];
++  turn = await import('../src/app/api/turn/route');
++  getDb = (await import('../src/lib/db')).getDb;
++});
++
++afterAll(() => {
++  fs.rmSync(DATA_DIR, { recursive: true, force: true });
++});
++
++const post = (body: unknown) =>
++  turn.POST(new Request(`http://${HOST}/api/turn`, { method: 'POST', headers: { host: HOST, 'content-type': 'application/json' }, body: JSON.stringify(body) }));
++
++/** Reads the whole NDJSON stream. */
++async function drain(res: Response): Promise<TurnEvent[]> {
++  expect(res.status).toBe(200);
++  const text = await res.text();
++  return text
++    .split('\n')
++    .filter((l) => l.trim())
++    .map((l) => JSON.parse(l) as TurnEvent);
++}
++
++describe('POST /api/turn: Retry of an audit that can no longer be sent complete', () => {
++  let conversationId: string;
++  let audit: Message;
++  let snapshot: Message[];
++
++  it('setup: a question, a complete audit, then one answer replaced by a much longer one', async () => {
++    const events = await drain(await post({ type: 'message', text: 'API retry test: hedge SOL with BTC?' }));
++    conversationId = (events.find((e) => e.type === 'conversation') as Extract<TurnEvent, { type: 'conversation' }>).conversation.id;
++    await drain(await post({ type: 'action', conversationId, action: { kind: 'redteam', target: 'answers' } }));
++    const all = getMessages(getDb(), conversationId);
++    const audits = all.filter((m) => m.job?.redteam?.target === 'answers');
++    expect(audits.length).toBeGreaterThanOrEqual(2);
++    expect(audits.every((m) => m.status === 'finished' && m.job!.audit!.coverage === 'complete')).toBe(true);
++    audit = audits[0];
++    const claude = all.find((m) => m.mode === 'independent' && m.participantId === 'claude')!;
++    updateMessage(getDb(), claude.id, { content: `GROWN ${'x'.repeat(249_990)}` });
++    snapshot = getMessages(getDb(), conversationId);
++  });
++
++  it('a plain Retry is refused with the reason (409), before any stream; nothing is sent or changed', async () => {
++    const res = await post({ type: 'retry', conversationId, messageId: audit.id });
++    expect(res.status).toBe(409);
++    expect(res.headers.get('content-type')).toMatch(/application\/json/);
++    const { error } = (await res.json()) as { error: string };
++    expect(error).toMatch(/^Since this audit was sent, Claude's answer has grown to 249,996 characters \(it was [\d,]+\)\. With everything in full, this request would carry about [\d,]+ characters, and one request carries up to about 200,000, so it can't be sent as a complete audit\. Nothing was sent, and this result stays as it is\.$/);
++    expect(getMessages(getDb(), conversationId)).toEqual(snapshot);
++  });
++
++  it('"partial" is accepted only for an audit', async () => {
++    const answer = snapshot.find((m) => m.mode === 'independent')!;
++    const res = await post({ type: 'retry', conversationId, messageId: answer.id, coverage: 'partial' });
++    expect(res.status).toBe(400);
++    expect((await res.json()).error).toBe('Only a Red Team audit of the answers can be retried as a partial audit.');
++    expect(getMessages(getDb(), conversationId)).toEqual(snapshot);
++  });
++
++  it('when you choose the partial audit, it is sent once, cut to fit, and recorded as partial by your choice', async () => {
++    const events = await drain(await post({ type: 'retry', conversationId, messageId: audit.id, coverage: 'partial' }));
++    expect(events.at(-1)).toEqual({ type: 'end' });
++    expect(events.some((e) => e.type === 'notice' && e.level === 'error')).toBe(false);
++    const after = getMessages(getDb(), conversationId).find((m) => m.id === audit.id)!;
++    expect(after.status).toBe('finished');
++    expect(after.job!.audit).toMatchObject({ coverage: 'partial', retriedFrom: 'complete' });
++    const cut = after.contextReport!.items.filter((i) => i.sent < i.total);
++    expect(cut).toHaveLength(1);
++    expect(cut[0].total).toBe(249_996);
++    // Nothing else changed: the other results are as they were.
++    const others = getMessages(getDb(), conversationId).filter((m) => m.id !== audit.id);
++    expect(others).toEqual(snapshot.filter((m) => m.id !== audit.id));
++  });
++});
+diff --git a/tests/e2e/b-audit-render.e2e.mjs b/tests/e2e/b-audit-render.e2e.mjs
+index 3acac8b..c7759df 100644
+--- a/tests/e2e/b-audit-render.e2e.mjs
++++ b/tests/e2e/b-audit-render.e2e.mjs
+@@ -1,11 +1,15 @@
+ /**
+- * 1.5.0-rc.2 in a real browser, simulated answers only:
++ * 1.5.0-rc.2 and rc.3 in a real browser, simulated answers only:
+  *   - Red Team: audit the answers — scope and request count before sending,
+  *     coverage after; repeats and earlier critiques disclosed; over the
+  *     per-request limit, a warning and two deliberate alternatives.
+  *   - Equations, money and approximation tildes in an answer, on desktop and
+  *     phone, including an answer saved before this version and one that is
+  *     still arriving; Copy still copies the stored text; accessibility scan.
++ *   - rc.3: code inside quotes and lists, indented code and code spans over
++ *     two lines are shown exactly as written; a Retry of a complete audit that
++ *     no longer fits sends nothing, says why and offers the choices, and is
++ *     sent partial only when that is chosen.
+  *
+  * Long answers and the equation sample are written into the test's own
+  * throwaway database (as an earlier version, or a model, would have saved
+@@ -160,6 +164,67 @@ describe('Red Team: audit the answers', () => {
+       await page.close();
+     }
+   });
++
++  test('rc.3: Retry of a complete audit after an answer grew past the limit sends nothing, says why, offers the choices; partial only when chosen', async () => {
++    const t3 = await apiTurn(base, { type: 'message', text: 'Retry test: audit, then an answer grows' });
++    await apiTurn(base, { type: 'action', conversationId: t3, action: { kind: 'redteam', target: 'answers' } });
++    const msgs = await apiMessages(base, t3);
++    const chatgptAudit = msgs.find((m) => m.job?.redteam?.target === 'answers' && m.participantId === 'openai');
++    const claude = msgs.find((m) => m.mode === 'independent' && m.participantId === 'claude');
++    const was = claude.content.trim().length;
++    // The audit was stopped part-way (as with Stop: what arrived and its send record are kept) …
++    db.prepare("UPDATE messages SET status = 'cancelled', error = 'Stopped.' WHERE id = ?").run(chatgptAudit.id);
++    // … and Claude's answer was then replaced (as by Retry) with a much longer one.
++    db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(`GROWN ${'x'.repeat(198_994)}`, claude.id);
++    const kept = JSON.stringify((await apiMessages(base, t3)).find((m) => m.id === chatgptAudit.id));
++
++    // The phone only looks; the desktop then also chooses the partial audit.
++    for (const opts of [PHONE, DESKTOP]) {
++      const page = await browser.newPage(opts);
++      const posts = [];
++      page.on('request', (r) => r.method() === 'POST' && r.url().includes('/api/turn') && posts.push(r.postData()));
++      await openAt(page, base, { t: t3, tab: 'combine' });
++      const card = page.locator(`#msg-${chatgptAudit.id}`);
++      const choices = card.locator('.b-retrychoices');
++      await choices.waitFor();
++      const text = (await choices.innerText()).replace(/\s+/g, ' ');
++      assert.match(text, new RegExp(`^Can't retry it as it was\\. Since this audit was sent, Claude's answer has grown to 199,000 characters \\(it was ${n(was)}\\)\\. With everything in full, this request would carry about [\\d,]+ characters, and one request carries up to about 200,000, so it can't be sent as a complete audit\\. Nothing was sent, and this result stays as it is\\.`));
++      assert.match(text, /A partial audit would send Claude's answer: first [\d,]+ of 199,000 characters\. Everything else in full\. It is labelled partial\./);
++      assert.equal(await card.getByRole('button', { name: /^Retry ChatGPT/ }).count(), 0, 'no plain Retry is offered');
++      assert.ok(await card.getByRole('button', { name: 'Retry as a partial audit (1 request, cut to fit, labelled partial; replaces this result)' }).isVisible());
++      assert.ok(await card.getByRole('button', { name: 'Audit each answer separately instead (3 requests, each complete; this result stays)' }).isVisible());
++      assert.ok((await noSideways(page)) <= 0, 'no sideways scrolling');
++      assert.ok(await page.locator('[data-scroll="combine"]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1), 'the choices wrap');
++      const violations = await axe(page);
++      if (violations) assert.deepEqual(violations, [], 'no serious or critical accessibility issues');
++      await choices.evaluate((el, block) => el.scrollIntoView({ block }), opts === PHONE ? 'start' : 'center');
++      await shot(page, `retry-blocked-${opts === PHONE ? 'phone' : 'desktop'}`);
++      assert.deepEqual(posts, [], 'looking sends nothing');
++      if (opts === DESKTOP) {
++        // Asked directly, the server refuses too, before anything is sent or cleared.
++        const res = await fetch(`${base}api/turn`, {
++          method: 'POST',
++          headers: { 'content-type': 'application/json', origin: new URL(base).origin },
++          body: JSON.stringify({ type: 'retry', conversationId: t3, messageId: chatgptAudit.id }),
++        });
++        assert.equal(res.status, 409);
++        assert.match((await res.json()).error, /^Since this audit was sent, Claude's answer has grown to 199,000 characters/);
++        assert.equal(JSON.stringify((await apiMessages(base, t3)).find((m) => m.id === chatgptAudit.id)), kept, 'the result and its record are unchanged');
++        // Choosing the partial audit: one request, labelled partial, and as your choice.
++        await card.getByRole('button', { name: /^Retry as a partial audit/ }).click();
++        await card.locator('.b-answer-head .kind', { hasText: 'Partial Red Team audit' }).waitFor({ timeout: 60_000 });
++        await waitIdle(page);
++        assert.equal(posts.length, 1);
++        assert.deepEqual(JSON.parse(posts[0]), { type: 'retry', conversationId: t3, messageId: chatgptAudit.id, coverage: 'partial' });
++        const cov = (await card.locator('.b-auditcov').innerText()).replace(/\s+/g, ' ');
++        assert.match(cov, /^Partial: Claude's answer: first [\d,]+ of 199,000 characters\. The rest was not audited\./);
++        assert.match(cov, /Retried as a partial audit, as you chose\. It was asked for as a complete audit, which by then could no longer be sent\./);
++        await card.locator('.b-auditcov').evaluate((el) => el.scrollIntoView({ block: 'center' }));
++        await shot(page, 'retry-partial-result-desktop');
++      }
++      await page.close();
++    }
++  });
+ });
+ 
+ // ---------------------------------------------------------------------------
+@@ -200,14 +265,60 @@ const seen = (locator) =>
+     return c.textContent.replace(/\s+/g, ' ');
+   });
+ 
++/** rc.3: code in quotes and lists, indented code and a code span over two lines, next to real math. */
++const CODE_SAMPLE = [
++  'Code stays as written:',
++  '',
++  '> ```',
++  '> \\(x^2\\) and $a^2$',
++  '> ```',
++  '',
++  '> Quoted indented code:',
++  '>',
++  '>     \\(y^2\\) = $$b$$',
++  '',
++  '- In a list:',
++  '',
++  '  ```',
++  '  \\[z\\]',
++  '  ```',
++  '',
++  'A span `\\(p\\) over',
++  'two $q^2$ lines` and real math \\(r^2\\).',
++].join('\n');
++const CODE_SEEN = ['\\(x^2\\) and $a^2$', '\\(y^2\\) = $$b$$', '\\[z\\]', '\\(p\\) over two $q^2$ lines'];
++const codeOf = (locator) => locator.locator('code').evaluateAll((els) => els.map((e) => e.textContent.replace(/\n$/, '').replace(/\n/g, ' ')));
++
+ describe('equations, money and approximation tildes', () => {
+   let t;
+   let chatgpt;
++  let claude;
+   before(async () => {
+     t = await apiTurn(base, { type: 'message', text: 'Rendering test: size the BTC and SOL positions' });
+     chatgpt = (await answersOf(t)).find((a) => a.participantId === 'openai');
+-    // An answer saved earlier (no re-sending needed): the renderer works on stored text.
++    claude = (await answersOf(t)).find((a) => a.participantId === 'claude');
++    // Answers saved earlier (no re-sending needed): the renderer works on stored text.
+     db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(SAMPLE, chatgpt.id);
++    db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(CODE_SAMPLE, claude.id);
++  });
++
++  test('rc.3, desktop and phone: code in quotes and lists, indented code and a two-line code span are shown exactly as written', async () => {
++    for (const opts of [DESKTOP, PHONE]) {
++      const page = await browser.newPage(opts);
++      await openAt(page, base, { t });
++      if (opts === PHONE) await page.getByRole('button', { name: /^Read Claude's full answer/ }).click();
++      const body = opts === PHONE ? page.locator('.prose-rt').first() : page.locator(`#msg-${claude.id} .b-pane-body .prose-rt`);
++      await body.locator('.katex').first().waitFor();
++      assert.deepEqual(await codeOf(body), CODE_SEEN);
++      assert.equal(await body.locator('code .katex, pre .katex').count(), 0, 'nothing inside code is typeset');
++      assert.equal(await body.locator('.katex').count(), 1, 'the real equation outside the code is typeset');
++      assert.ok((await noSideways(page)) <= 0);
++      const violations = await axe(page);
++      if (violations) assert.deepEqual(violations, [], 'no serious or critical accessibility issues');
++      await body.locator('pre').first().evaluate((el) => el.scrollIntoView({ block: 'start' }));
++      await shot(page, `code-${opts === PHONE ? 'phone' : 'desktop'}`);
++      await page.close();
++    }
+   });
+ 
+   test('desktop: equations typeset, money and tildes as typed, ~~double~~ struck, code and links kept; Copy copies the stored text', async () => {
+diff --git a/tests/red-team-audit.test.ts b/tests/red-team-audit.test.ts
+index 473280b..5eadcb5 100644
+--- a/tests/red-team-audit.test.ts
++++ b/tests/red-team-audit.test.ts
+@@ -14,11 +14,11 @@
+ import { describe, expect, it } from 'vitest';
+ import { auditCoverage } from '../src/lib/client/auditView';
+ import { openDatabase } from '../src/lib/db';
+-import { createConversation, getMessages } from '../src/lib/db/repo';
+-import { describeAudit } from '../src/lib/orchestration/action-info';
++import { createConversation, getMessages, updateMessage } from '../src/lib/db/repo';
++import { describeAudit, describeAuditRetry } from '../src/lib/orchestration/action-info';
+ import { AUDIT_BUDGET_CHARS, auditMaterial, cutLevel } from '../src/lib/orchestration/audit';
+ import { NEARBY_CHARS } from '../src/lib/orchestration/context';
+-import { retryMessage, runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
++import { AuditRetryBlockedError, retryMessage, runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
+ import { planAction, planMessageTurn, PlanError } from '../src/lib/orchestration/plan';
+ import type { AIProvider } from '../src/lib/providers/types';
+ import type { AuditCoverage, CouncilAction, Message, ProviderId } from '../src/lib/types';
+@@ -57,7 +57,10 @@ function table() {
+     followUp: (text: string, parentMessageId: string) => runTurn(deps, convo.id, planMessageTurn({ text, parentMessageId, messages: messages(), settings: s })),
+     act: (action: CouncilAction) => runTurn(deps, convo.id, planAction(action, messages(), s)),
+     audit: (opts: { critiques?: boolean; coverage?: AuditCoverage } = {}) => t.act({ kind: 'redteam', target: 'answers', ...opts }),
+-    retry: (id: string) => retryMessage(deps, id),
++    retry: (id: string, opts?: { coverage?: 'partial' }) => retryMessage(deps, id, opts),
++    db,
++    deps,
++    conversationId: convo.id,
+     /** The prompts of the last `n` requests. */
+     prompts: (n: number) => calls.slice(-n).map((c) => ({ seat: c.seat, text: c.request.messages.map((m) => m.content).join('\n') })),
+     answers: (questionText: string) => {
+@@ -296,24 +299,273 @@ describe('over the limit for one request', () => {
+     expect(auditCoverage(r, t.byId())!.state).toBe('complete');
+   });
+ 
+-  it('a Retry after an audited answer grew past the limit is recorded and labelled as partial, never as complete', async () => {
++  it('cutLevel keeps short messages whole and cuts only the longest, to the same length', () => {
++    expect(cutLevel([100, 200], 10_000, 0)).toBeNull();
++    expect(cutLevel([1_000, 50_000, 300_000], 100_000, 0)).toBe(49_500);
++    expect(cutLevel([1_000, 30_000, 300_000], 100_000, 0)).toBe(69_000);
++  });
++});
++
++describe('Retry never turns an audit partial by itself (rc.3)', () => {
++  /** A complete audit of the two long answers, then Claude's original answer replaced (Retry) by one past the limit. */
++  async function auditThenGrow(t: ReturnType<typeof table>, grownChars = 250_000) {
++    const { chatgpt, claude } = await pairOfLongAnswers(t);
++    await t.audit();
++    const audits = auditsOf(t.messages());
++    expect(audits.map((m) => auditCoverage(m, t.byId())!.state)).toEqual(['complete', 'complete']);
++    t.behaviour.claude.reply = text(grownChars, 'CLAUDE-RETRIED-HUGE');
++    await t.retry(claude.id);
++    expect(t.messages().find((m) => m.id === claude.id)!.content.length).toBe(grownChars);
++    t.behaviour.openai.reply = 'AUDIT-RETRIED by ChatGPT';
++    return { chatgpt, claude, audit: audits[0] };
++  }
++  const row = (t: ReturnType<typeof table>, id: string) => t.messages().find((m) => m.id === id)!;
++
++  it('the reported case: Retry of a complete audit after an answer grew past the limit is stopped before sending, and the result and its record are kept', async () => {
++    const t = table();
++    const { audit } = await auditThenGrow(t);
++    const before = row(t, audit.id);
++    const calls = t.calls.length;
++
++    await expect(t.retry(audit.id)).rejects.toThrow(AuditRetryBlockedError);
++    await expect(t.retry(audit.id)).rejects.toThrow(
++      /^Since this audit was sent, Claude's answer has grown to 250,000 characters \(it was 22,864\)\. With everything in full, this request would carry about 2\d\d,000 characters, and one request carries up to about 200,000, so it can't be sent as a complete audit\. Nothing was sent, and this result stays as it is\.$/,
++    );
++    expect(t.calls.length).toBe(calls); // no provider request
++    const after = row(t, audit.id);
++    expect(after).toEqual(before); // text, status, send record, job: all unchanged
++    expect(auditCoverage(after, t.byId())!.state).toBe('complete'); // still says what it was when it was sent
++  });
++
++  it('the choices offered: a partial Retry (1 request), or a new audit with each answer in its own request, complete', async () => {
++    const t = table();
++    // 190,000 characters: too long with the other answer in one request, short enough on its own.
++    const { audit } = await auditThenGrow(t, 190_000);
++    const d = describeAuditRetry(audit, t.messages(), s)!;
++    expect(d.partial.possible).toBe(true);
++    expect(d.partial.button).toBe('Retry as a partial audit (1 request, cut to fit, labelled partial; replaces this result)');
++    expect(d.partial.lines[0]).toMatch(/^A partial audit would send Claude's answer: first [\d,]+ of 190,000 characters\.$/);
++    expect(d.separate).toEqual({
++      possible: true,
++      requests: 2,
++      action: { kind: 'redteam', target: 'answers', coverage: 'separate', participantIds: ['openai'], questionId: audit.job!.audit!.questionId },
++      leavesOutCritiques: false,
++    });
++  });
++
++  it('a partial audit is sent only when you choose it: 1 request, cut to fit, labelled partial and as your choice', async () => {
++    const t = table();
++    const { audit } = await auditThenGrow(t);
++    const calls = t.calls.length;
++    await t.retry(audit.id, { coverage: 'partial' });
++    expect(t.calls.length).toBe(calls + 1);
++    const p = t.prompts(1)[0];
++    expect(p.seat).toBe('openai');
++    expect(p.text).toContain('…[truncated');
++    expect(p.text).toContain('do not describe this audit as complete');
++    expect(p.text).toContain('Red Team: audit the answers to question 1 (partial: cut to fit, chosen on Retry; no earlier critiques)');
++    expect(p.text).not.toContain('(complete;');
++    const after = row(t, audit.id);
++    expect(after.content).toBe('AUDIT-RETRIED by ChatGPT');
++    expect(after.job!.audit).toMatchObject({ coverage: 'partial', retriedFrom: 'complete' });
++    const view = auditCoverage(after, t.byId())!;
++    expect(view.state).toBe('partial');
++    expect(view.lines[0]).toMatch(/^Partial: Claude's answer: first [\d,]+ of 250,000 characters\. The rest was not audited\.$/);
++    expect(view.lines).toContain('Retried as a partial audit, as you chose. It was asked for as a complete audit, which by then could no longer be sent.');
++    const sent = after.contextReport!.items.filter((i) => i.id !== after.requestMessageId).reduce((n, i) => n + i.sent, 0);
++    expect(sent).toBeLessThanOrEqual(AUDIT_BUDGET_CHARS);
++  });
++
++  it('after a partial Retry you chose, a later Retry is checked again: sent complete if it fits again, otherwise you choose again', async () => {
++    const t = table();
++    const { audit, claude } = await auditThenGrow(t);
++    await t.retry(audit.id, { coverage: 'partial' });
++    expect(auditCoverage(row(t, audit.id), t.byId())!.state).toBe('partial');
++    // The long answer is replaced again, by one that fits: a plain Retry sends the audit complete, as first asked.
++    updateMessage(t.db, claude.id, { content: text(22_864, 'CLAUDE-SHORT-AGAIN') });
++    expect(describeAuditRetry(row(t, audit.id), t.messages(), s)).toBeNull();
++    let calls = t.calls.length;
++    t.behaviour.openai.reply = 'COMPLETE-AGAIN';
++    await t.retry(audit.id);
++    expect(t.calls.length).toBe(calls + 1);
++    const p = t.prompts(1)[0].text;
++    expect(p).not.toContain('[truncated');
++    expect(p).toContain('Red Team: audit the answers to question 1 (complete; no earlier critiques)');
++    expect(p).toContain('Everything above was sent in full.');
++    let after = row(t, audit.id);
++    expect(after.job!.audit!.coverage).toBe('complete');
++    expect(after.job!.audit!.retriedFrom).toBeUndefined();
++    const view = auditCoverage(after, t.byId())!;
++    expect(view.state).toBe('complete');
++    expect(view.lines.join(' ')).not.toContain('Retried as a partial audit');
++    // Too long once more: a plain Retry is stopped again, with nothing sent or changed.
++    updateMessage(t.db, claude.id, { content: text(250_000, 'CLAUDE-HUGE-AGAIN') });
++    after = row(t, audit.id);
++    calls = t.calls.length;
++    await expect(t.retry(audit.id)).rejects.toThrow(AuditRetryBlockedError);
++    expect(t.calls.length).toBe(calls);
++    expect(row(t, audit.id)).toEqual(after);
++  });
++
++  it('while a partial Retry you chose still does not fit, the next Retry asks again rather than sending partial by itself', async () => {
++    const t = table();
++    const { audit } = await auditThenGrow(t);
++    await t.retry(audit.id, { coverage: 'partial' });
++    const after = row(t, audit.id);
++    const calls = t.calls.length;
++    expect(describeAuditRetry(after, t.messages(), s)).not.toBeNull();
++    await expect(t.retry(audit.id)).rejects.toThrow(AuditRetryBlockedError);
++    expect(t.calls.length).toBe(calls);
++    expect(row(t, audit.id)).toEqual(after);
++    await t.retry(audit.id, { coverage: 'partial' });
++    expect(t.calls.length).toBe(calls + 1);
++    expect(row(t, audit.id).job!.audit).toMatchObject({ coverage: 'partial', retriedFrom: 'complete' });
++  });
++
++  it('"each answer separately" is a new audit of the same question, even after a newer question; the old result stays', async () => {
++    const t = table();
++    const { audit, chatgpt, claude } = await auditThenGrow(t, 190_000);
++    t.behaviour.openai.reply = 'Q2 answer by ChatGPT';
++    t.behaviour.claude.reply = 'Q2 answer by Claude';
++    await t.question('Q2-NEWER: an unrelated newer question');
++    const before = row(t, audit.id);
++    const d = describeAuditRetry(audit, t.messages(), s)!;
++    t.behaviour.openai.reply = 'SEPARATE-AUDIT by ChatGPT';
++    const calls = t.calls.length;
++    await t.act(d.separate.action!);
++    expect(t.calls.length).toBe(calls + 2);
++    const prompts = t.prompts(2);
++    expect(prompts.map((x) => x.seat)).toEqual(['openai', 'openai']);
++    expect(prompts.map((x) => [x.text.includes('END-CHATGPT-ORIGINAL'), x.text.includes('END-CLAUDE-RETRIED-HUGE')])).toEqual([
++      [true, false],
++      [false, true],
++    ]);
++    for (const x of prompts) {
++      expect(x.text).not.toContain('[truncated');
++      expect(x.text).not.toContain('Q2-NEWER');
++    }
++    const fresh = auditsOf(t.messages()).filter((m) => m.content === 'SEPARATE-AUDIT by ChatGPT');
++    expect(fresh.map((m) => [m.job!.audit!.questionId, m.job!.audit!.answerIds])).toEqual([
++      [audit.job!.audit!.questionId, [chatgpt.id]],
++      [audit.job!.audit!.questionId, [claude.id]],
++    ]);
++    expect(fresh.map((m) => auditCoverage(m, t.byId())!.state)).toEqual(['complete', 'complete']);
++    expect(row(t, audit.id)).toEqual(before);
++  });
++
++  it('a one-answer audit whose answer alone no longer fits: stopped, and only the partial Retry is offered', async () => {
++    const t = table();
++    const { claude } = await pairOfLongAnswers(t);
++    await t.audit({ coverage: 'separate' });
++    const claudeAudit = auditsOf(t.messages()).find((m) => m.job!.audit!.answerIds[0] === claude.id && m.participantId === 'claude')!;
++    t.behaviour.claude.reply = text(210_000, 'CLAUDE-ALONE-TOO-LONG');
++    await t.retry(claude.id);
++    const calls = t.calls.length;
++    const before = row(t, claudeAudit.id);
++    await expect(t.retry(claudeAudit.id)).rejects.toThrow(/so it can't be sent as a complete audit of this answer\. Nothing was sent/);
++    expect(t.calls.length).toBe(calls);
++    expect(row(t, claudeAudit.id)).toEqual(before);
++    const d = describeAuditRetry(claudeAudit, t.messages(), s)!;
++    expect([d.partial.possible, d.separate.possible]).toEqual([true, false]);
++    t.behaviour.claude.reply = 'PARTIAL-ONE';
++    await t.retry(claudeAudit.id, { coverage: 'partial' });
++    const view = auditCoverage(row(t, claudeAudit.id), t.byId())!;
++    expect(view.state).toBe('partial');
++    expect(view.lines).toContain("One answer per request: this one audited Claude's answer.");
++    expect(view.lines).toContain('Retried as a partial audit, as you chose. It was asked for as a complete audit of this answer, which by then could no longer be sent.');
++    expect(t.prompts(1)[0].text).toContain('This request contains one of the original answers');
++  });
++
++  it('an audited answer that failed when it was retried: stopped (it would be missing); partial only by choice, and says it was not sent', async () => {
++    const t = table();
++    const { claude, audit } = await (async () => {
++      const r = await pairOfLongAnswers(t);
++      await t.audit();
++      return { ...r, audit: auditsOf(t.messages())[0] };
++    })();
++    t.behaviour.claude.failTimes = 1;
++    await t.retry(claude.id);
++    expect(row(t, claude.id).status).toBe('error');
++    const calls = t.calls.length;
++    await expect(t.retry(audit.id)).rejects.toThrow(/^Claude's answer has no finished text now \(it failed or was stopped when retried\), so this can't be sent as a complete audit again\. Nothing was sent/);
++    expect(t.calls.length).toBe(calls);
++    // Nothing would be cut: the choice says what it leaves out, and "each answer separately" isn't offered for one answer.
++    const d = describeAuditRetry(audit, t.messages(), s)!;
++    expect(d.partial.button).toBe("Retry without Claude's answer (1 request, labelled partial; replaces this result)");
++    expect(d.partial.lines).toEqual(["Claude's answer would be left out.", 'Everything else in full. It is labelled partial.']);
++    expect(d.separate.possible).toBe(false);
++    t.behaviour.openai.reply = 'WITHOUT-CLAUDE';
++    await t.retry(audit.id, { coverage: 'partial' });
++    const view = auditCoverage(row(t, audit.id), t.byId())!;
++    expect(view.state).toBe('partial');
++    expect(view.lines[0]).toBe("Partial: Claude's answer: not sent. The rest was not audited.");
++  });
++
++  it('while an audited answer is being written, the audit is not retried at all', async () => {
++    const t = table();
++    const { claude } = await pairOfLongAnswers(t);
++    await t.audit();
++    const audit = auditsOf(t.messages())[0];
++    updateMessage(t.db, claude.id, { status: 'responding' });
++    const calls = t.calls.length;
++    await expect(t.retry(audit.id)).rejects.toThrow(/^Claude's answer is being written right now\. Retry this audit once it has finished\./);
++    await expect(t.retry(audit.id, { coverage: 'partial' })).rejects.toThrow(/^Wait until Claude's answer has finished\. Nothing was sent/);
++    expect(t.calls.length).toBe(calls);
++  });
++
++  it('an audit that still fits retries as before, complete; asking for partial then changes nothing', async () => {
+     const t = table();
+     await pairOfLongAnswers(t);
+     await t.audit();
+     const audit = auditsOf(t.messages())[0];
+-    const claude = t.answers('QUESTION-EVIDENCE')[1];
+-    t.behaviour.claude.reply = text(250_000, 'CLAUDE-RETRIED-HUGE');
+-    await t.retry(claude.id);
+-    t.behaviour.openai.reply = 'AUDIT-RETRIED';
++    expect(describeAuditRetry(audit, t.messages(), s)).toBeNull();
++    t.behaviour.openai.reply = 'AGAIN';
+     await t.retry(audit.id);
+-    const again = t.messages().find((m) => m.id === audit.id)!;
+-    expect(auditCoverage(again, t.byId())!.state).toBe('partial');
++    await t.retry(audit.id, { coverage: 'partial' });
++    const after = row(t, audit.id);
++    expect(after.job!.audit!.coverage).toBe('complete');
++    expect(after.job!.audit!.retriedFrom).toBeUndefined();
++    expect(auditCoverage(after, t.byId())!.state).toBe('complete');
++    expect(t.prompts(2).every((p) => !p.text.includes('[truncated'))).toBe(true);
+   });
+ 
+-  it('cutLevel keeps short messages whole and cuts only the longest, to the same length', () => {
+-    expect(cutLevel([100, 200], 10_000, 0)).toBeNull();
+-    expect(cutLevel([1_000, 50_000, 300_000], 100_000, 0)).toBe(49_500);
+-    expect(cutLevel([1_000, 30_000, 300_000], 100_000, 0)).toBe(69_000);
++  it('immediately before sending: a request planned as complete that no longer fits is not sent (nothing recorded as sent)', async () => {
++    const t = table();
++    const { claude } = await pairOfLongAnswers(t);
++    const plan = planAction({ kind: 'redteam', target: 'answers', coverage: 'separate' }, t.messages(), s);
++    // Claude's answer changes after the plan was checked and before its requests are sent.
++    updateMessage(t.db, claude.id, { content: text(210_000, 'GREW-AFTER-PLANNING') });
++    const calls = t.calls.length;
++    await runTurn(t.deps, t.conversationId, plan);
++    // Stage 1 (ChatGPT's answer, still complete) is sent to both models; stage 2 (Claude's) to neither.
++    expect(t.calls.length).toBe(calls + 2);
++    expect(t.prompts(2).every((p) => p.text.includes('END-CHATGPT-ORIGINAL') && !p.text.includes('GREW-AFTER-PLANNING'))).toBe(true);
++    const stage2 = auditsOf(t.messages()).filter((m) => m.job!.audit!.answerIds[0] === claude.id);
++    expect(stage2).toHaveLength(2);
++    for (const m of stage2) {
++      expect(m.status).toBe('error');
++      expect(m.error).toMatch(/^Not sent\. With everything in full, this request would carry about 2\d\d,000 characters, and one request carries up to about 200,000, so it can't be sent as a complete audit of this answer\.$/);
++      expect(m.contextReport).toBeNull();
++      expect(m.content).toBe('');
++    }
++    // Its Retry offers the partial audit, by choice.
++    expect(describeAuditRetry(stage2[0], t.messages(), s)!.partial.possible).toBe(true);
++  });
++
++  it('only an audit can be retried as partial', async () => {
++    const t = table();
++    const { chatgpt } = await pairOfLongAnswers(t);
++    await expect(t.retry(chatgpt.id, { coverage: 'partial' })).rejects.toThrow('Only a Red Team audit of the answers can be retried as a partial audit.');
++  });
++
++  it('an audit can name its question; anything that is not a question here is refused', async () => {
++    const t = table();
++    const { chatgpt } = await pairOfLongAnswers(t);
++    expect(() => planAction({ kind: 'redteam', target: 'answers', questionId: chatgpt.id }, t.messages(), s)).toThrow('That question is not in this conversation.');
++    expect(() => planAction({ kind: 'redteam', target: 'answers', questionId: 'nope' }, t.messages(), s)).toThrow('That question is not in this conversation.');
++    const ok = turnRequestSchema.safeParse({ type: 'retry', conversationId: 'c', messageId: 'm', coverage: 'partial' });
++    expect(ok.success).toBe(true);
++    expect(turnRequestSchema.safeParse({ type: 'retry', conversationId: 'c', messageId: 'm', coverage: 'complete' }).success).toBe(false);
+   });
+ });
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,411 @@
+From 0e7420cad1789e117d9e63040c7874092e53aec7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 8 Oct 2026 20:59:22 -0700
+Subject: [PATCH] Routing patch 2: an explicit new question keeps its round
+
+Audit item 1 (preview.1): "Red-team my NEW PROJECT plan" asked of picked
+Claude + Grok with the Chairman matched the typed Red Team rule before the
+new-round rule, so it never became a round: the tools stayed on the older
+question and the Chairman read the older material.
+
+- plan.ts: newRound (an explicit new question) is checked before the typed
+  Red Team / Critique rules. Two or more models, no reply and no referenced
+  answers always answer independently as a round; a Chairman asked with it
+  is anchored on it (THIS_REQUEST, as before).
+- recipients.ts: previewRecipients({ newQuestion }) lets an ask form mark
+  every question whose recipients it decides (picker or default Everyone).
+  Typed @mentions never set newRound.
+- Tests: the audit's scenario after an Everyone question, as a first
+  question, Everyone from the ask form, Retry in that round, and typed
+  commands / one-answer Red Team / referencing questions unchanged.
+- ROUTING-PATCH.md: where each fix takes effect (Concept B vs the legacy
+  1.4.4 composer), narrowed: fix 1 needs an interface that keeps an empty
+  pick, which the 1.4.4 To row does not.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ ROUTING-PATCH.md                    | 103 ++++++++++++++---------
+ src/lib/orchestration/plan.ts       |  18 ++++-
+ src/lib/orchestration/recipients.ts |  19 ++++-
+ tests/routing-patch.test.ts         | 121 +++++++++++++++++++++++++++-
+ 4 files changed, 214 insertions(+), 47 deletions(-)
+
+diff --git a/ROUTING-PATCH.md b/ROUTING-PATCH.md
+index 342ddde..0d15f0a 100644
+--- a/ROUTING-PATCH.md
++++ b/ROUTING-PATCH.md
+@@ -1,66 +1,97 @@
+-# Routing patch (1.5.0): two fixes found in the audit
++# Routing patch (1.5.0): fixes found in the audits
+ 
+-This patch is a separate commit on top of 1.4.4, made before the Concept B interface. The interface relies on it, but it is self-contained (it also updates the 1.4.4 composer, so it can be applied to 1.4.4 on its own; the 1.5.0 preview then replaces those screens with Concept B):
+-- its own tests are in `tests/routing-patch.test.ts`;
+-- the full 1.4.4 test suite still passes with it applied;
+-- it is also shipped as `patches/0001-routing-patch.patch` for review.
++Two separate commits on top of 1.4.4, before the Concept B interface. Each is also shipped as a patch file for review:
+ 
+-Nothing here changes sign-in, the database layout, billing safeguards, the paid-API key handling, or which provider serves a seat.
++| Patch | Commit | What |
++|---|---|---|
++| `patches/0001-routing-patch.patch` | `bf39e32` (preview.1) | Fix 1: unticking a model you @mentioned. Fix 2: picked models get their own round, including the Chairman summary asked with it. |
++| `patches/0002-explicit-new-round.patch` | preview.2 | Fix 2, completed after the independent audit: an explicit new question keeps its round even when its words read like a command ("Red-team my NEW PROJECT plan"). |
++
++Neither changes sign-in, the database layout, billing safeguards, the paid-API key handling, prompt texts, or which provider serves a seat. Their tests are in `tests/routing-patch.test.ts`, and the rest of the test suite passes with them applied.
++
++## Where each fix takes effect
++
++The patches change the shared routing code (`recipients.ts`, `plan.ts`, `execute.ts`, the `/api/turn` schema). Whether a fix reaches the screen depends on the interface that calls it:
++
++| | **Concept B** (this preview) | **Legacy 1.4.4 composer**, if the patches are applied to 1.4.4 alone |
++|---|---|---|
++| Fix 1: untick an @mentioned model | **Effective.** Concept B's picker keeps a pick of nobody, so the conflict is shown and asking is blocked until it is resolved. | **Not effective.** The 1.4.4 To row's `toggleChip` (unchanged by the patch) turns an empty pick back into "no pick", so the typed @mention still decides, exactly as in 1.4.4. The patch adds the logic but does not change that composer. |
++| Fix 2: picked models get a round | **Effective.** | **Effective for two or more picked chips:** patch 0001 makes the composer send `newRound`. |
++| Fix 2: Chairman summary of that round | **Effective.** | **Effective** for two or more picked chips with the Chairman chip, and for `@Table @Chairman`. |
++| Fix 2 completed (0002): command-like wording keeps the round | **Effective** for every question asked from the ask form, whether to Everyone or to picked models. | **Effective for two or more picked chips only.** Everyone in the 1.4.4 composer doesn't send `newRound`, so "Red-team my plan" asked of everyone stays a 1.4.4 red-team turn there. |
++
++Checked by applying both patches to a clean 1.4.4 checkout and running `tests/routing-patch.test.ts` there (planner, executor and schema level; the 1.4.4 screens themselves were not driven in a browser). See the preview.2 verification record.
+ 
+ ## Fix 1: unticking a model that the message @mentions
+ 
+-**Before.** Suppose the message says `@Claude is SQLite enough?` and you unticked Claude. The picker stored "nobody ticked" the same way as "no pick at all". With no pick, the typed @mention decided, so Claude stayed ticked and was still asked. No conflict appeared and there was no explanation.
++**Before.** Suppose the message says `@Claude is SQLite enough?` and you unticked Claude. The picker stored "nobody ticked" the same way as "no pick at all". With no pick, the typed @mention decided, so Claude stayed ticked and was still asked, with no conflict shown and no explanation.
+ 
+ **Now.** Picking nobody is a real choice, distinct from not picking. `isNobody()` in `src/lib/orchestration/recipients.ts` detects it.
+ 
+ | Situation | Result |
+ |---|---|
+ | Nobody ticked, the message @mentions Claude | A conflict: "Your message @mentions Claude, but no model is ticked." Nothing can be sent until you choose either *Use my @mention* (the @mention decides) or *Remove the @mention* (the text loses it, and you tick a model). |
+-| Nobody ticked, no @mentions | Send is blocked: "No model is ticked. Tick at least one, or choose Everyone." It no longer falls back to everyone silently. |
++| Nobody ticked, no @mentions | Asking is blocked: "No model is ticked. Tick at least one, or choose Everyone." It no longer falls back to everyone silently. |
+ | No pick at all | Unchanged: the planner's default (everyone, or the author when replying). |
+ 
+-**Scope.** This fix is client-side only: `recipients.ts` (the preview the Send button uses) and the Concept B picker. The server never sees a pick, only the final message text, so server routing is unchanged.
++**Scope.** This fix is client-side only: `recipients.ts` (the preview the Ask button uses) and an interface that keeps an empty pick (Concept B). The server never sees a pick, only the final message text.
+ 
+-## Fix 2: picked models get their own independent round
++## Fix 2: a new question to two or more models is its own round
+ 
+-**Before.** Picking Claude and Grok for a new question sent `@Claude @Grok …`. The planner treated it as a directed message: each model was told "the user is addressing you directly" and could see the conversation so far. It was never a round, so the discussion tools stayed tied to the last Everyone round:
++**Before.** Picking Claude and Grok for a new question sent `@Claude @Grok …`. The planner treated it as a directed message: each model was told "the user is addressing you directly". It was never a round, so the discussion tools stayed on the last Everyone round:
+ - **Debate** debated that older round's answers.
+ - **Synthesize, Consensus and Final Verdict** mixed the older round with the new answers.
+ - With no Everyone round at all, every tool stayed unavailable.
+ 
+-**Now.** When the person picks two or more models for a new question, they answer as their own independent round, and the tools work on it.
++**Now** (0001):
+ 
+ | Part | Change |
+ |---|---|
+-| Request | `POST /api/turn` accepts `newRound: true` for a message (validated as a boolean). Concept B's ask form sends it when two or more models are picked and the message is not a reply. The 1.4.x composer sends it too, so its preview and the server always agree. |
+-| Planner (`plan.ts`) | `newRound` counts as "convened". With two or more models, no reply and no referenced answers, the models answer in `independent` mode with the "Independent answers" round label. One picked model stays a directed reply. Typed @mentions without the flag behave exactly as in 1.4.4. |
+-| Prompts | These models get the existing independent-answer instruction ("answer it independently; other members are answering in parallel"). The directed instruction is no longer used for them. No prompt text was edited; only which existing instruction applies changes. |
+-| Context | As for any independent answer: the separate "Original question to the council" section is left out, and the models cannot see each other's answers to this question. |
+-| Discussion tools | The newest round, including a picked subset, becomes the anchor (`findAnchor`, unchanged). **Debate:** the round's participants and their answers. **Synthesize, Consensus, Final Verdict:** the round plus what follows it. **Red Team (the whole idea):** by default, now the round's participants rather than every switched-on model (`roundSeats`). |
+-| Chairman summary asked with the question | Before, a Chairman added to a new round (picked models + Chairman, or `@Table @Chairman`) was given the *previous* round's discussion as well as the new answers. Now it is anchored on the new question itself and its material is only that round's answers. Because the question's id only exists once it is saved, the planner marks the anchor as `THIS_REQUEST` and `runTurn` replaces it with the saved id before the job runs or is stored (so Retry replays it exactly). A Chairman asked with a single model, or `@Chairman` on its own, still reads the discussion since the current round, as in 1.4. |
+-| Missing answers | Already scoped to the models asked in the anchor round (`missingSeats`), so a model you didn't pick is never reported as "no usable answer". |
+-| Wording | When no round exists: "Ask two or more models a question first — these tools work on a round of independent answers." |
+-
+-## Tests
+-
+-**`tests/routing-patch.test.ts`** (13 tests) covers:
+-- **Fix 1:** the conflict, the blocked send, both resolutions, and the unchanged default.
+-- **Fix 2 in the preview:** which picks start a new round.
+-- **Fix 2 in the planner:** a subset answers independently; typed @mentions and single picks stay directed; a Chairman asked with a new round is anchored on it with no older material.
+-- **Request schema:** accepts `newRound` as a boolean and rejects anything else.
+-- **End to end through the real executor** (with a recording fake provider):
+-  - after an Everyone round, a picked subset becomes the anchor;
+-  - Debate, Synthesize and Red Team then use only its participants and answers;
++| Request | `POST /api/turn` accepts `newRound: true` for a message (validated as a boolean). |
++| Planner (`plan.ts`) | With `newRound`, two or more models, no reply and no referenced answers, the models answer in `independent` mode with the "Independent answers" round label. One model stays a directed reply. Typed @mentions without the flag behave exactly as in 1.4.4. |
++| Prompts | These models get the existing independent-answer instruction. No prompt text was edited; only which existing instruction applies changes. |
++| Context | As for any independent answer: the models cannot see each other's answers to this question. |
++| Discussion tools | The newest round becomes the anchor (`findAnchor`, unchanged). **Debate:** the round's participants and their answers. **Synthesize, Consensus, Final Verdict:** the round plus what follows it. **Red Team (the whole idea):** by default the round's participants (`roundSeats`). |
++| Chairman summary asked with the question | Anchored on the new question itself; its material is only that round's answers. The question's id only exists once it is saved, so the planner marks the anchor `THIS_REQUEST` and `runTurn` replaces it with the saved id before the job runs or is stored (Retry replays it exactly). A Chairman asked with a single model, or `@Chairman` alone, still reads the discussion since the current round, as in 1.4. |
++| Missing answers | Scoped to the models asked in the anchor round (`missingSeats`), so a model you didn't pick is never reported as missing. |
++
++### Completed in preview.2 (0002): an explicit new question keeps its round
++
++**The audit's case.** After an Everyone question, pick Claude and Grok, switch on the Chairman, and ask *"Red-team my NEW PROJECT plan."* The words matched the planner's typed-command rule for Red Team, which was checked *before* the new-round rule. So the models red-teamed instead of answering as a round, the tools stayed on the older question, and the Chairman was given the older material, although the ask form had promised a summary of this question's answers.
++
++**Now.** `newRound` means *an explicit new question* and is checked first. Two or more models, no reply and no referenced answers make a round, whatever the wording. The models still red-team the plan, because that is what the question asks; they do it independently, as a round.
++
++| Part | Change |
++|---|---|
++| Planner (`plan.ts`) | The `newRound` check comes before the typed Red Team / Critique rules. |
++| Preview (`recipients.ts`) | `previewRecipients({ newQuestion: true })`: Concept B's ask form sends `newRound` whenever the form decides the recipients (its picker, or its default Everyone). Typed @mentions never set it. |
++| Ask form (Concept B; in the interface commit, not in this patch) | When a question still won't be a round (typed @mentions, or it refers to earlier answers), the form says so before asking, and says which question the tools will keep working on. The Chairman option then describes what it will actually read. |
++| Unchanged | Typed commands (`@Claude @Grok red-team …`), Red Team on one answer, replies, handoffs, and questions that refer to earlier answers ("Red-team Claude's answer"). |
++
++## Tests (`tests/routing-patch.test.ts`, 18 tests)
++
++- **Fix 1:** the conflict, the blocked send, both resolutions, the unchanged default.
++- **Fix 2, preview and planner:** which picks start a new round; a subset answers independently; typed @mentions and single picks stay directed; a Chairman asked with a new round is anchored on it; the request schema.
++- **Fix 2 end to end** (real executor, recording fake provider):
++  - a picked subset becomes the anchor, and Debate, Synthesize and Red Team use its participants and answers;
+   - nobody is reported missing;
+-  - the models received the independent-answer instruction;
++  - the independent-answer instruction was sent;
+   - a subset-only conversation makes the tools available;
+-  - a Chairman summary asked with the picked round is stored with the real question id and is sent only that round's answers (nothing from the earlier round or its follow-up);
+-  - a Chairman asked with one model still reads the discussion since the current round;
++  - the Chairman summary is stored with the real question id and sent only that round's answers;
++  - a Chairman with one model still reads the discussion since the round;
+   - typed @mentions are unchanged.
++- **0002, the audit's scenario:**
++  - after an Everyone question, "Red-team my NEW PROJECT plan" to picked Claude + Grok + Chairman gives independent answers;
++  - the new question is the anchor, and the Chairman's stored anchor, material and context are the new question and its answers only (no "OLD QUESTION" in what it was sent);
++  - Debate and Red Team then ask Claude and Grok;
++  - the same as the first question of a conversation;
++  - Everyone from the ask form with the same wording;
++  - Retry of Grok failing in that round replays it independently, the Chairman was told Grok was missing, and the tools still use Claude and Grok;
++  - typed `@Claude @Grok red-team …`, Red Team on one answer, and "Red-team Claude's answer" keep their meaning.
+ 
+-One existing assertion was updated, to expect the new "Ask two or more models…" wording. 1.4.4's `toggleChip` helper and its tests are unchanged; Concept B does not use it.
++The first four 0002 tests fail without the 0002 change; the last one passes before and after (it guards what must not change).
+ 
+ ## Not changed
+ 
+ - Replies, handoffs ("@ChatGPT ask Claude …"), critiques, Red Team on one answer, Chairman review and Retry are planned as before.
+-- When a round is the anchor, the tools still include everything after it in the conversation (follow-ups, critiques, earlier tool results), up to the most recent 40 usable messages. This is described on each tool in Concept B.
++- What the tools send is unchanged. When a round is the anchor, the Chairman tools read everything from it onward, newest first, within their character limits (Concept B describes those limits on each tool; see README).
+diff --git a/src/lib/orchestration/plan.ts b/src/lib/orchestration/plan.ts
+index 33f8314..17a7a24 100644
+--- a/src/lib/orchestration/plan.ts
++++ b/src/lib/orchestration/plan.ts
+@@ -93,9 +93,11 @@ export interface MessageTurnInput {
+   messages: Message[];
+   settings: CouncilSettings;
+   /**
+-   * The person picked these models for a new question (in the picker, not by
+-   * typing @mentions). Two or more picked models then answer independently, as
+-   * their own round, and the discussion tools work on that round. Ignored for
++   * An explicit new question: the person asked it from the ask form and chose
++   * who answers there (Everyone or picked models), rather than typing
++   * @mentions. Two or more models then answer independently, as their own
++   * round, even if the wording reads like a command ("Red-team my plan"), and
++   * the discussion tools and a Chairman summary work on that round. Ignored for
+    * replies, handoffs and messages that reference earlier answers.
+    */
+   newRound?: boolean;
+@@ -190,7 +192,15 @@ export function planMessageTurn(input: MessageTurnInput): TurnPlan {
+   // --- Members ---------------------------------------------------------------
+   let mode: MessageMode;
+   let roundLabel: string | null = null;
+-  if (REDTEAM_INTENT.test(instruction)) {
++  // An explicit new question (newRound: asked from the ask form, not typed as @mentions) to two or
++  // more models is always a new round, even when its words read like a command ("Red-team my
++  // plan"): the person asked a question, so each model answers it independently and the tools
++  // and a Chairman summary work on it. Typed commands and replies keep the rules below.
++  const explicitRound = !!input.newRound && routing.members.length > 1 && refs.ids.length === 0 && !parent;
++  if (explicitRound) {
++    mode = 'independent';
++    roundLabel = 'Independent answers';
++  } else if (REDTEAM_INTENT.test(instruction)) {
+     mode = 'redteam';
+     roundLabel = 'Red Team';
+   } else if (CRITIQUE_INTENT.test(instruction) && refs.ids.length > 0) {
+diff --git a/src/lib/orchestration/recipients.ts b/src/lib/orchestration/recipients.ts
+index 389c9a3..ddfacd6 100644
+--- a/src/lib/orchestration/recipients.ts
++++ b/src/lib/orchestration/recipients.ts
+@@ -122,8 +122,10 @@ export interface RecipientPreview {
+   /** Every model was unticked on purpose. */
+   nobody?: boolean;
+   /**
+-   * A new question to two or more models picked in the picker: it starts its
+-   * own independent round (sent to the server as `newRound`).
++   * Sent to the server as `newRound`: the recipients come from the picker
++   * (two or more picked models), or, from the ask form (`newQuestion`), from
++   * the picker or its default (Everyone). Such a question starts its own
++   * independent round. Typed @mentions never set it.
+    */
+   newRound?: boolean;
+ }
+@@ -136,6 +138,12 @@ export function previewRecipients(input: {
+   parentMessageId?: string | null;
+   messages: Message[];
+   settings: CouncilSettings;
++  /**
++   * The ask form: a new question whose recipients the form decides (its
++   * picker, or its default Everyone). Two or more models then always answer
++   * as a new round, whatever the wording.
++   */
++  newQuestion?: boolean;
+ }): RecipientPreview {
+   const { settings, messages } = input;
+   const nobody = isNobody(input.selection);
+@@ -178,8 +186,11 @@ export function previewRecipients(input: {
+ 
+   let plan: TurnPlan | null = null;
+   let error: string | null = null;
+-  // Picked models (two or more, a new question) start their own round, exactly as the server will plan it.
+-  const pickedRound = source === 'picker' && !selection?.everyone && !input.parentMessageId && (selection?.members.length ?? 0) > 1;
++  // Picked models (two or more, a new question) start their own round, exactly as the server will plan it;
++  // from the ask form, so does Everyone (picked or the default). Typed @mentions keep their 1.4 rules.
++  const formRound = !!input.newQuestion && (source === 'picker' || source === 'default');
++  const pickedRound =
++    !input.parentMessageId && ((source === 'picker' && !selection?.everyone && (selection?.members.length ?? 0) > 1) || formRound);
+   try {
+     plan = planMessageTurn({ text: effectiveText, parentMessageId: input.parentMessageId ?? null, messages, settings, newRound: pickedRound });
+   } catch (e) {
+diff --git a/tests/routing-patch.test.ts b/tests/routing-patch.test.ts
+index 8b5a476..acc381e 100644
+--- a/tests/routing-patch.test.ts
++++ b/tests/routing-patch.test.ts
+@@ -15,7 +15,7 @@ import { describe, expect, it } from 'vitest';
+ import { openDatabase, type DB } from '../src/lib/db';
+ import { createConversation, getMessages } from '../src/lib/db/repo';
+ import { describeCouncilActions } from '../src/lib/orchestration/action-info';
+-import { runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
++import { retryMessage, runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
+ import { discussionAfter, findAnchor, missingSeats, planAction, planMessageTurn, roundSeats, THIS_REQUEST } from '../src/lib/orchestration/plan';
+ import {
+   NOBODY_PICKED,
+@@ -110,7 +110,7 @@ describe('fix 2: two or more picked models start their own independent round', (
+ });
+ 
+ /** A real executor run with a recording fake provider per seat (no model is called). */
+-function table() {
++function table(behaviour: Record<string, { failTimes?: number; reply?: string }> = {}) {
+   const db: DB = openDatabase(':memory:');
+   const convo = createConversation(db);
+   const calls: RecordedCall[] = [];
+@@ -121,7 +121,7 @@ function table() {
+     emit: () => undefined,
+     persistIntervalMs: 0,
+     resolveProvider: (p) => {
+-      if (!providers.has(p.id)) providers.set(p.id, new FakeProvider(p.providerId as ProviderId, p.id, calls, {}));
++      if (!providers.has(p.id)) providers.set(p.id, new FakeProvider(p.providerId as ProviderId, p.id, calls, behaviour[p.id] ?? {}));
+       return providers.get(p.id)!;
+     },
+   };
+@@ -129,6 +129,12 @@ function table() {
+   return {
+     calls,
+     messages,
++    retry: (id: string) => retryMessage(deps, id),
++    /** Ask from Concept B's ask form: the form's own preview decides the text and newRound, as in the browser. */
++    askForm: (text: string, selection: RecipientSelection | null) => {
++      const p = previewRecipients({ text, selection, parentMessageId: null, messages: messages(), settings: s, newQuestion: true });
++      return runTurn(deps, convo.id, planMessageTurn({ text: p.effectiveText, newRound: p.newRound, messages: messages(), settings: s }));
++    },
+     ask: (text: string, newRound = false, parentMessageId: string | null = null) =>
+       runTurn(deps, convo.id, planMessageTurn({ text, newRound, parentMessageId, messages: messages(), settings: s })),
+   };
+@@ -217,3 +223,112 @@ describe('fix 2 end to end: the discussion tools follow the newest round and its
+     expect(all.filter((m) => m.authorType === 'model' && m.seq > findAnchor(all)!.seq + 3).map((m) => m.mode)).toEqual(['directed', 'directed']);
+   });
+ });
++
++/**
++ * Preview.2 (audit item 1): an explicit new question keeps its round even when
++ * its words read like a command. Before, "Red-team my NEW PROJECT plan" asked of
++ * picked Claude + Grok with the Chairman became a red-team turn: the tools stayed
++ * on the older question and the Chairman read the older material.
++ */
++describe('an explicit new question keeps its round, whatever its wording', () => {
++  const PICK: RecipientSelection = { everyone: false, members: ['claude', 'grok'], chairman: true };
++  const NEW_Q = 'Red-team my NEW PROJECT plan';
++
++  it('after an Everyone question: independent answers, the Chairman reads only them, and later tools use Claude and Grok', async () => {
++    const t = table();
++    await t.ask('OLD QUESTION: should we build it in-house?');
++    await t.askForm(NEW_Q, PICK);
++    const all = t.messages();
++    const q = all.find((m) => m.authorType === 'user' && m.content.includes('NEW PROJECT'))!;
++    const members = all.filter((m) => m.requestMessageId === q.id && m.role === 'member');
++    expect(members.map((m) => [m.participantId, m.mode, m.roundLabel])).toEqual([
++      ['claude', 'independent', 'Independent answers'],
++      ['grok', 'independent', 'Independent answers'],
++    ]);
++    expect(findAnchor(all)?.id).toBe(q.id);
++
++    // The Chairman summary: anchored on the new question, given only its answers.
++    const chair = all.find((m) => m.requestMessageId === q.id && m.role === 'chairman')!;
++    expect(chair.job!.anchorMessageId).toBe(q.id);
++    expect([...chair.referencedMessageIds].sort()).toEqual(members.map((m) => m.id).sort());
++    expect(chair.contextMessageIds.filter((id) => id !== q.id).sort()).toEqual(members.map((m) => m.id).sort());
++    const sent = t.calls.filter((c) => c.seat === 'openai').at(-1)!.request.messages.map((m) => m.content).join('\n');
++    expect(sent).toContain('NEW PROJECT');
++    expect(sent).not.toContain('OLD QUESTION');
++
++    // Later tools: Claude and Grok, on the new question.
++    expect(describeCouncilActions(all, s, false).find((x) => x.key === 'debate')!.recipients.map((r) => r.id)).toEqual(['claude', 'grok']);
++    expect(planAction({ kind: 'redteam', target: 'idea' }, all, s).stages[0].map((j) => j.participantId)).toEqual(['claude', 'grok']);
++    const synth = planAction({ kind: 'synthesize' }, all, s).stages[0][0];
++    expect(synth.anchorMessageId).toBe(q.id);
++    expect(synth.referencedMessageIds.every((id) => all.find((m) => m.id === id)!.requestMessageId === q.id)).toBe(true);
++  });
++
++  it('as the first question of a conversation too', async () => {
++    const t = table();
++    await t.askForm(NEW_Q, PICK);
++    const all = t.messages();
++    const q = all.find((m) => m.authorType === 'user')!;
++    expect(all.filter((m) => m.requestMessageId === q.id && m.role === 'member').map((m) => m.mode)).toEqual(['independent', 'independent']);
++    expect(findAnchor(all)?.id).toBe(q.id);
++    const chair = all.find((m) => m.role === 'chairman')!;
++    expect(chair.job!.anchorMessageId).toBe(q.id);
++  });
++
++  it('Everyone from the ask form, with the same wording, is a round as well', async () => {
++    const t = table();
++    await t.ask('OLD QUESTION: should we build it in-house?');
++    await t.askForm(NEW_Q, null); // the ask form's default: Everyone
++    const all = t.messages();
++    const q = all.find((m) => m.authorType === 'user' && m.content.includes('NEW PROJECT'))!;
++    expect(all.filter((m) => m.requestMessageId === q.id).map((m) => m.mode)).toEqual(['independent', 'independent', 'independent']);
++    expect(findAnchor(all)?.id).toBe(q.id);
++  });
++
++  it('Retry of a failed answer in that round replays it independently, with the same anchor', async () => {
++    const grok: { failTimes?: number } = {};
++    const t = table({ grok });
++    await t.ask('OLD QUESTION: should we build it in-house?');
++    grok.failTimes = 1; // Grok fails once, in the new round
++    await t.askForm(NEW_Q, PICK);
++    const q = t.messages().find((m) => m.authorType === 'user' && m.content.includes('NEW PROJECT'))!;
++    const failed = t.messages().find((m) => m.requestMessageId === q.id && m.participantId === 'grok' && m.role === 'member')!;
++    expect(failed.status).toBe('error');
++    // The Chairman still summarized the round it had (and was told Grok is missing), anchored on the new question.
++    const chair = t.messages().find((m) => m.requestMessageId === q.id && m.role === 'chairman')!;
++    expect(chair.job!.anchorMessageId).toBe(q.id);
++    expect(chair.job!.missingParticipantIds).toEqual(['grok']);
++    await t.retry(failed.id);
++    const retried = t.messages().find((m) => m.id === failed.id)!;
++    expect([retried.status, retried.mode]).toEqual(['finished', 'independent']);
++    const claudeNew = t.messages().find((m) => m.requestMessageId === q.id && m.participantId === 'claude')!;
++    expect(retried.contextMessageIds).not.toContain(claudeNew.id); // still independent
++    expect(findAnchor(t.messages())?.id).toBe(q.id);
++    expect(planAction({ kind: 'debate' }, t.messages(), s).stages[0].map((j) => j.participantId)).toEqual(['claude', 'grok']);
++  });
++
++  it('typed commands keep their meaning: "@Claude @Grok red-team …" and Red Team on one answer', async () => {
++    const t = table();
++    await t.ask('OLD QUESTION: should we build it in-house?');
++    const old = findAnchor(t.messages())!;
++    // Typed @mentions decide (no newRound, also from the ask form): a red-team turn, not a round.
++    const typed = previewRecipients({ text: '@Claude @Grok red-team my plan', selection: null, messages: t.messages(), settings: s, newQuestion: true });
++    expect(typed.newRound).toBe(false);
++    expect(typed.plan!.stages[0].map((j) => j.mode)).toEqual(['redteam', 'redteam']);
++    await t.ask('@Claude @Grok red-team my plan');
++    expect(findAnchor(t.messages())?.id).toBe(old.id);
++    // Red Team on one answer is unchanged.
++    const answer = t.messages().find((m) => m.participantId === 'claude' && m.mode === 'independent')!;
++    const one = planAction({ kind: 'redteam', target: 'message', messageId: answer.id }, t.messages(), s);
++    expect(one.stages[0].map((j) => [j.participantId, j.mode, j.redteam?.target])).toEqual([
++      ['openai', 'redteam', 'message'],
++      ['grok', 'redteam', 'message'],
++    ]);
++    // newRound never overrides a reply or a question that references earlier answers.
++    expect(planMessageTurn({ text: "Red-team Claude's answer", newRound: true, messages: t.messages(), settings: s }).stages[0].map((j) => j.mode)).toEqual([
++      'redteam',
++      'redteam',
++      'redteam',
++    ]);
++  });
++});
+-- 
+2.43.0
+

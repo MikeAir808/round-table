@@ -1,0 +1,57 @@
+{
+  "name": "round-table",
+  "version": "1.5.0-rc.3",
+  "private": true,
+  "description": "A multi-model AI council — convene OpenAI, Claude and Grok in one shared room.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "next dev -H 127.0.0.1",
+    "dev:mock": "ROUND_TABLE_MOCK=1 next dev -H 127.0.0.1",
+    "demo": "node scripts/demo.mjs",
+    "demo:not-connected": "node scripts/demo.mjs --not-connected",
+    "demo:reset": "node scripts/demo.mjs --reset",
+    "rc": "node scripts/rc.mjs",
+    "build": "next build",
+    "start": "next start -H 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node --test --test-concurrency=1 tests/e2e/b-navigation.e2e.mjs tests/e2e/b-selection-routing.e2e.mjs tests/e2e/b-billing-stop.e2e.mjs tests/e2e/b-keyboard.e2e.mjs tests/e2e/b-layout.e2e.mjs tests/e2e/b-settings.e2e.mjs tests/e2e/b-details.e2e.mjs tests/e2e/b-plans.e2e.mjs tests/e2e/b-audit-render.e2e.mjs",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "build:webpack": "next build --webpack"
+  },
+  "dependencies": {
+    "katex": "0.18.9",
+    "lucide-react": "^1.48.0",
+    "mdast-util-from-markdown": "^2.0.3",
+    "mdast-util-math": "3.0.0",
+    "micromark-extension-math": "3.1.0",
+    "micromark-factory-space": "^2.1.0",
+    "micromark-util-character": "^2.1.1",
+    "micromark-util-types": "^2.0.3",
+    "next": "^16.3.8",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "7.0.1",
+    "remark-gfm": "^4.0.1",
+    "unified": "^11.0.5",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.3",
+    "@types/node": "^22.20.4",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "playwright-core": "1.56.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^5.0.2"
+  },
+  "overrides": {
+    "katex": "$katex"
+  }
+}

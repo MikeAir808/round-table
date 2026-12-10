@@ -1,0 +1,1083 @@
+From e58c46769bfe109d534490178eb7bbf59059b9e4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 13 Oct 2026 13:45:32 -0700
+Subject: [PATCH] rc.2: readable equations and literal approximation tildes in
+ answers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The shared answer renderer (src/components/Markdown.tsx):
+- Math: remark-math + rehype-katex (KaTeX). $$…$$ only; single dollars
+  are never math, so amounts stay amounts. src/lib/client/mathText.ts
+  turns \[…\], \(…\), one-line $$…$$ and clearly-TeX $…$ into $$…$$,
+  never inside code (fenced, indented, inline) and never without the
+  closing delimiter (streaming). KaTeX runs in its safe mode (trust off,
+  bounded expansion); an equation it can't read is shown as typed. MathML
+  is kept for screen readers. A displayed equation wider than the answer
+  scrolls on its own and only then becomes a named keyboard stop.
+- Tildes: remark-gfm singleTilde: false. "~$3.157bn" stays as typed;
+  ~~double~~ still strikes through.
+- Stored text and Copy are unchanged; raw HTML is still not rendered.
+- Dependencies: remark-math 6.0.0, rehype-katex 7.0.1, katex 0.18.9
+  (pinned for all dependents via overrides; 0.16.x is affected by
+  GHSA-238p-pmpm-9mq7). npm audit: 0 vulnerabilities.
+- tests/rendering.test.ts: equations, money, tildes, code, links, raw HTML,
+  KaTeX safe mode, partial streaming text, the delimiter rules.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ package-lock.json           | 311 ++++++++++++++++++++++++++++++++++++
+ package.json                |   6 +
+ src/app/globals.css         |   6 +
+ src/components/Markdown.tsx |  61 ++++++-
+ src/lib/client/mathText.ts  | 208 ++++++++++++++++++++++++
+ tests/rendering.test.ts     | 250 +++++++++++++++++++++++++++++
+ 6 files changed, 837 insertions(+), 5 deletions(-)
+ create mode 100644 src/lib/client/mathText.ts
+ create mode 100644 tests/rendering.test.ts
+
+diff --git a/package-lock.json b/package-lock.json
+index 380be4b..8ed3d27 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -8,12 +8,15 @@
+       "name": "round-table",
+       "version": "1.5.0-rc.1",
+       "dependencies": {
++        "katex": "0.18.9",
+         "lucide-react": "^1.48.0",
+         "next": "^16.3.8",
+         "react": "^19.3.0",
+         "react-dom": "^19.3.0",
+         "react-markdown": "^10.1.0",
++        "rehype-katex": "7.0.1",
+         "remark-gfm": "^4.0.1",
++        "remark-math": "6.0.0",
+         "zod": "^4.6.5"
+       },
+       "devDependencies": {
+@@ -1801,6 +1804,12 @@
+         "@types/unist": "*"
+       }
+     },
++    "node_modules/@types/katex": {
++      "version": "0.16.8",
++      "resolved": "https://registry.npmjs.org/@types/katex/-/katex-0.16.8.tgz",
++      "integrity": "sha512-trgaNyfU+Xh2Tc+ABIb44a5AYUpicB3uwirOioeOkNPPbmgRNtcWyDeeFRzjPZENO9Vq8gvVqfhaaXWLlevVwg==",
++      "license": "MIT"
++    },
+     "node_modules/@types/mdast": {
+       "version": "4.0.4",
+       "resolved": "https://registry.npmjs.org/@types/mdast/-/mdast-4.0.4.tgz",
+@@ -2033,6 +2042,15 @@
+         "url": "https://github.com/sponsors/wooorm"
+       }
+     },
++    "node_modules/commander": {
++      "version": "15.0.0",
++      "resolved": "https://registry.npmjs.org/commander/-/commander-15.0.0.tgz",
++      "integrity": "sha512-z67u4ZhzCL/Tydu1lJARtEZYWbWaN7oYLHbsuzocr6y4N6WZAagG3RQ4FW61V1/0+jImpj293XfrcYnd1qxtPg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=22.12.0"
++      }
++    },
+     "node_modules/csstype": {
+       "version": "3.2.3",
+       "resolved": "https://registry.npmjs.org/csstype/-/csstype-3.2.3.tgz",
+@@ -2115,6 +2133,18 @@
+         "node": ">=10.13.0"
+       }
+     },
++    "node_modules/entities": {
++      "version": "6.0.1",
++      "resolved": "https://registry.npmjs.org/entities/-/entities-6.0.1.tgz",
++      "integrity": "sha512-aN97NXWF6AWBTahfVOIrB/NShkzi5H7F9r1s9mD3cDj4Ko5f2qhhVoYMibXF7GlLveb/D2ioWay8lxI97Ven3g==",
++      "license": "BSD-2-Clause",
++      "engines": {
++        "node": ">=0.12"
++      },
++      "funding": {
++        "url": "https://github.com/fb55/entities?sponsor=1"
++      }
++    },
+     "node_modules/es-module-lexer": {
+       "version": "2.3.2",
+       "resolved": "https://registry.npmjs.org/es-module-lexer/-/es-module-lexer-2.3.2.tgz",
+@@ -2252,6 +2282,101 @@
+       "dev": true,
+       "license": "ISC"
+     },
++    "node_modules/hast-util-from-dom": {
++      "version": "5.0.1",
++      "resolved": "https://registry.npmjs.org/hast-util-from-dom/-/hast-util-from-dom-5.0.1.tgz",
++      "integrity": "sha512-N+LqofjR2zuzTjCPzyDUdSshy4Ma6li7p/c3pA78uTwzFgENbgbUrm2ugwsOdcjI1muO+o6Dgzp9p8WHtn/39Q==",
++      "license": "ISC",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "hastscript": "^9.0.0",
++        "web-namespaces": "^2.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
++    "node_modules/hast-util-from-html": {
++      "version": "2.0.3",
++      "resolved": "https://registry.npmjs.org/hast-util-from-html/-/hast-util-from-html-2.0.3.tgz",
++      "integrity": "sha512-CUSRHXyKjzHov8yKsQjGOElXy/3EKpyX56ELnkHH34vDVw1N1XSQ1ZcAvTyAPtGqLTuKP/uxM+aLkSPqF/EtMw==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "devlop": "^1.1.0",
++        "hast-util-from-parse5": "^8.0.0",
++        "parse5": "^7.0.0",
++        "vfile": "^6.0.0",
++        "vfile-message": "^4.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
++    "node_modules/hast-util-from-html-isomorphic": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/hast-util-from-html-isomorphic/-/hast-util-from-html-isomorphic-2.0.0.tgz",
++      "integrity": "sha512-zJfpXq44yff2hmE0XmwEOzdWin5xwH+QIhMLOScpX91e/NSGPsAzNCvLQDIEPyO2TXi+lBmU6hjLIhV8MwP2kw==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "hast-util-from-dom": "^5.0.0",
++        "hast-util-from-html": "^2.0.0",
++        "unist-util-remove-position": "^5.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
++    "node_modules/hast-util-from-parse5": {
++      "version": "8.0.3",
++      "resolved": "https://registry.npmjs.org/hast-util-from-parse5/-/hast-util-from-parse5-8.0.3.tgz",
++      "integrity": "sha512-3kxEVkEKt0zvcZ3hCRYI8rqrgwtlIOFMWkbclACvjlDw8Li9S2hk/d51OI0nr/gIpdMHNepwgOKqZ/sy0Clpyg==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "@types/unist": "^3.0.0",
++        "devlop": "^1.0.0",
++        "hastscript": "^9.0.0",
++        "property-information": "^7.0.0",
++        "vfile": "^6.0.0",
++        "vfile-location": "^5.0.0",
++        "web-namespaces": "^2.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
++    "node_modules/hast-util-is-element": {
++      "version": "3.0.0",
++      "resolved": "https://registry.npmjs.org/hast-util-is-element/-/hast-util-is-element-3.0.0.tgz",
++      "integrity": "sha512-Val9mnv2IWpLbNPqc/pUem+a7Ipj2aHacCwgNfTiK0vJKl0LF+4Ba4+v1oPHFpf3bLYmreq0/l3Gud9S5OH42g==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
++    "node_modules/hast-util-parse-selector": {
++      "version": "4.0.0",
++      "resolved": "https://registry.npmjs.org/hast-util-parse-selector/-/hast-util-parse-selector-4.0.0.tgz",
++      "integrity": "sha512-wkQCkSYoOGCRKERFWcxMVMOcYE2K1AaNLU8DXS9arxnLOUEWbOXKXiJUNzEpqZ3JOKpnha3jkFrumEjVliDe7A==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/hast-util-to-jsx-runtime": {
+       "version": "2.3.6",
+       "resolved": "https://registry.npmjs.org/hast-util-to-jsx-runtime/-/hast-util-to-jsx-runtime-2.3.6.tgz",
+@@ -2279,6 +2404,22 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/hast-util-to-text": {
++      "version": "4.0.2",
++      "resolved": "https://registry.npmjs.org/hast-util-to-text/-/hast-util-to-text-4.0.2.tgz",
++      "integrity": "sha512-KK6y/BN8lbaq654j7JgBydev7wuNMcID54lkRav1P0CaE1e47P72AWWPiGKXTJU271ooYzcvTAn/Zt0REnvc7A==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "@types/unist": "^3.0.0",
++        "hast-util-is-element": "^3.0.0",
++        "unist-util-find-after": "^5.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/hast-util-whitespace": {
+       "version": "3.0.0",
+       "resolved": "https://registry.npmjs.org/hast-util-whitespace/-/hast-util-whitespace-3.0.0.tgz",
+@@ -2292,6 +2433,23 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/hastscript": {
++      "version": "9.0.1",
++      "resolved": "https://registry.npmjs.org/hastscript/-/hastscript-9.0.1.tgz",
++      "integrity": "sha512-g7df9rMFX/SPi34tyGCyUBREQoKkapwdY/T04Qn9TDWfHhAYt4/I0gMVirzK5wEzeUqIjEB+LXC/ypb7Aqno5w==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "comma-separated-tokens": "^2.0.0",
++        "hast-util-parse-selector": "^4.0.0",
++        "property-information": "^7.0.0",
++        "space-separated-tokens": "^2.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/html-url-attributes": {
+       "version": "3.0.1",
+       "resolved": "https://registry.npmjs.org/html-url-attributes/-/html-url-attributes-3.0.1.tgz",
+@@ -2374,6 +2532,22 @@
+         "jiti": "lib/jiti-cli.mjs"
+       }
+     },
++    "node_modules/katex": {
++      "version": "0.18.9",
++      "resolved": "https://registry.npmjs.org/katex/-/katex-0.18.9.tgz",
++      "integrity": "sha512-8ad9RyoKsb/g8/yLFE+KAlP+DhbCTRUNi/V9XGsxn0R+trJJltNwzcDNo0q/DEkOy5fQUQTAQyCXCYSE+OakTQ==",
++      "funding": [
++        "https://opencollective.com/katex",
++        "https://github.com/sponsors/katex"
++      ],
++      "license": "MIT",
++      "dependencies": {
++        "commander": "^15.0.0"
++      },
++      "bin": {
++        "katex": "cli.js"
++      }
++    },
+     "node_modules/lightningcss": {
+       "version": "1.32.0",
+       "resolved": "https://registry.npmjs.org/lightningcss/-/lightningcss-1.32.0.tgz",
+@@ -2815,6 +2989,25 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/mdast-util-math": {
++      "version": "3.0.0",
++      "resolved": "https://registry.npmjs.org/mdast-util-math/-/mdast-util-math-3.0.0.tgz",
++      "integrity": "sha512-Tl9GBNeG/AhJnQM221bJR2HPvLOSnLE/T9cJI9tlc6zwQk2nPk/4f0cHkOdEixQPC/j8UtKDdITswvLAy1OZ1w==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "@types/mdast": "^4.0.0",
++        "devlop": "^1.0.0",
++        "longest-streak": "^3.0.0",
++        "mdast-util-from-markdown": "^2.0.0",
++        "mdast-util-to-markdown": "^2.1.0",
++        "unist-util-remove-position": "^5.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/mdast-util-mdx-expression": {
+       "version": "2.0.1",
+       "resolved": "https://registry.npmjs.org/mdast-util-mdx-expression/-/mdast-util-mdx-expression-2.0.1.tgz",
+@@ -3138,6 +3331,25 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/micromark-extension-math": {
++      "version": "3.1.0",
++      "resolved": "https://registry.npmjs.org/micromark-extension-math/-/micromark-extension-math-3.1.0.tgz",
++      "integrity": "sha512-lvEqd+fHjATVs+2v/8kg9i5Q0AP2k85H0WUOwpIVvUML8BapsMvh1XAogmQjOCsLpoKRCVQqEkQBB3NhVBcsOg==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/katex": "^0.16.0",
++        "devlop": "^1.0.0",
++        "katex": "^0.16.0",
++        "micromark-factory-space": "^2.0.0",
++        "micromark-util-character": "^2.0.0",
++        "micromark-util-symbol": "^2.0.0",
++        "micromark-util-types": "^2.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/micromark-factory-destination": {
+       "version": "2.0.1",
+       "resolved": "https://registry.npmjs.org/micromark-factory-destination/-/micromark-factory-destination-2.0.1.tgz",
+@@ -3674,6 +3886,18 @@
+       "integrity": "sha512-CmBKiL6NNo/OqgmMn95Fk9Whlp2mtvIv+KNpQKN2F4SjvrEesubTRWGYSg+BnWZOnlCaSTU1sMpsBOzgbYhnsA==",
+       "license": "MIT"
+     },
++    "node_modules/parse5": {
++      "version": "7.3.0",
++      "resolved": "https://registry.npmjs.org/parse5/-/parse5-7.3.0.tgz",
++      "integrity": "sha512-IInvU7fabl34qmi9gY8XOVxhYyMyuH2xUNpb2q8/Y+7552KlejkRvqvD19nMoUW/uQGGbqNpA6Tufu5FL5BZgw==",
++      "license": "MIT",
++      "dependencies": {
++        "entities": "^6.0.0"
++      },
++      "funding": {
++        "url": "https://github.com/inikulin/parse5?sponsor=1"
++      }
++    },
+     "node_modules/picocolors": {
+       "version": "1.1.1",
+       "resolved": "https://registry.npmjs.org/picocolors/-/picocolors-1.1.1.tgz",
+@@ -3793,6 +4017,25 @@
+         "react": ">=18"
+       }
+     },
++    "node_modules/rehype-katex": {
++      "version": "7.0.1",
++      "resolved": "https://registry.npmjs.org/rehype-katex/-/rehype-katex-7.0.1.tgz",
++      "integrity": "sha512-OiM2wrZ/wuhKkigASodFoo8wimG3H12LWQaH8qSPVJn9apWKFSH3YOCtbKpBorTVw/eI7cuT21XBbvwEswbIOA==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "@types/katex": "^0.16.0",
++        "hast-util-from-html-isomorphic": "^2.0.0",
++        "hast-util-to-text": "^4.0.0",
++        "katex": "^0.16.0",
++        "unist-util-visit-parents": "^6.0.0",
++        "vfile": "^6.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/remark-gfm": {
+       "version": "4.0.1",
+       "resolved": "https://registry.npmjs.org/remark-gfm/-/remark-gfm-4.0.1.tgz",
+@@ -3811,6 +4054,22 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/remark-math": {
++      "version": "6.0.0",
++      "resolved": "https://registry.npmjs.org/remark-math/-/remark-math-6.0.0.tgz",
++      "integrity": "sha512-MMqgnP74Igy+S3WwnhQ7kqGlEerTETXMvJhrUzDikVZ2/uogJCb+WHUg97hK9/jcfc0dkD73s3LN8zU49cTEtA==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/mdast": "^4.0.0",
++        "mdast-util-math": "^3.0.0",
++        "micromark-extension-math": "^3.0.0",
++        "unified": "^11.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/remark-parse": {
+       "version": "11.0.0",
+       "resolved": "https://registry.npmjs.org/remark-parse/-/remark-parse-11.0.0.tgz",
+@@ -4187,6 +4446,20 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/unist-util-find-after": {
++      "version": "5.0.0",
++      "resolved": "https://registry.npmjs.org/unist-util-find-after/-/unist-util-find-after-5.0.0.tgz",
++      "integrity": "sha512-amQa0Ep2m6hE2g72AugUItjbuM8X8cGQnFoHk0pGfrFeT9GZhzN5SW8nRsiGKK7Aif4CrACPENkA6P/Lw6fHGQ==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/unist": "^3.0.0",
++        "unist-util-is": "^6.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/unist-util-is": {
+       "version": "6.0.1",
+       "resolved": "https://registry.npmjs.org/unist-util-is/-/unist-util-is-6.0.1.tgz",
+@@ -4213,6 +4486,20 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/unist-util-remove-position": {
++      "version": "5.0.0",
++      "resolved": "https://registry.npmjs.org/unist-util-remove-position/-/unist-util-remove-position-5.0.0.tgz",
++      "integrity": "sha512-Hp5Kh3wLxv0PHj9m2yZhhLt58KzPtEYKQQ4yxfYFEO7EvHwzyDYnduhHnY1mDxoqr7VUwVuHXk9RXKIiYS1N8Q==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/unist": "^3.0.0",
++        "unist-util-visit": "^5.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/unist-util-stringify-position": {
+       "version": "4.0.0",
+       "resolved": "https://registry.npmjs.org/unist-util-stringify-position/-/unist-util-stringify-position-4.0.0.tgz",
+@@ -4269,6 +4556,20 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/vfile-location": {
++      "version": "5.0.3",
++      "resolved": "https://registry.npmjs.org/vfile-location/-/vfile-location-5.0.3.tgz",
++      "integrity": "sha512-5yXvWDEgqeiYiBe1lbxYF7UMAIm/IcopxMHrMQDq3nvKcjPKIhZklUKL+AE7J7uApI4kwe2snsK+eI6UTj9EHg==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/unist": "^3.0.0",
++        "vfile": "^6.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/vfile-message": {
+       "version": "4.0.3",
+       "resolved": "https://registry.npmjs.org/vfile-message/-/vfile-message-4.0.3.tgz",
+@@ -4728,6 +5029,16 @@
+         "@jridgewell/sourcemap-codec": "^1.6.0"
+       }
+     },
++    "node_modules/web-namespaces": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/web-namespaces/-/web-namespaces-2.0.1.tgz",
++      "integrity": "sha512-bKr1DkiNa2krS7qxNtdrtHAmzuYGFQLiQ13TsorsdT6ULTkPLKuu5+GsFpDlg6JFjUTwX2DyhMPG2be8uPrqsQ==",
++      "license": "MIT",
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/wooorm"
++      }
++    },
+     "node_modules/why-is-node-running": {
+       "version": "3.2.2",
+       "resolved": "https://registry.npmjs.org/why-is-node-running/-/why-is-node-running-3.2.2.tgz",
+diff --git a/package.json b/package.json
+index e18ef0d..658fae9 100644
+--- a/package.json
++++ b/package.json
+@@ -23,12 +23,15 @@
+     "build:webpack": "next build --webpack"
+   },
+   "dependencies": {
++    "katex": "0.18.9",
+     "lucide-react": "^1.48.0",
+     "next": "^16.3.8",
+     "react": "^19.3.0",
+     "react-dom": "^19.3.0",
+     "react-markdown": "^10.1.0",
++    "rehype-katex": "7.0.1",
+     "remark-gfm": "^4.0.1",
++    "remark-math": "6.0.0",
+     "zod": "^4.6.5"
+   },
+   "devDependencies": {
+@@ -41,5 +44,8 @@
+     "tsx": "^4.23.15",
+     "typescript": "^5.9.3",
+     "vitest": "^5.0.2"
++  },
++  "overrides": {
++    "katex": "$katex"
+   }
+ }
+diff --git a/src/app/globals.css b/src/app/globals.css
+index ae333fc..34c295d 100644
+--- a/src/app/globals.css
++++ b/src/app/globals.css
+@@ -154,6 +154,12 @@ body {
+ .prose-rt th, .prose-rt td { border-bottom: 1px solid var(--color-line); padding: 0.45em 0.7em; text-align: left; vertical-align: top; }
+ .prose-rt th { color: var(--color-ink); font-weight: 600; font-family: var(--font-sans); }
+ .prose-rt hr { border: 0; border-top: 1px solid var(--color-line); }
++/* Math (KaTeX). A displayed equation wider than the answer scrolls on its own; the page never scrolls sideways. */
++.prose-rt .katex { font-size: 1.06em; }
++.prose-rt .katex-display { margin: 0.9em 0; padding: 0.2em 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; }
++.prose-rt .katex-display:focus-visible { outline: 2px solid var(--color-gold); outline-offset: 3px; border-radius: 4px; }
++/* An equation KaTeX can't read is shown as typed. */
++.prose-rt .katex-error { font-family: var(--font-mono); font-size: 0.85em; white-space: pre-wrap; overflow-wrap: anywhere; }
+ @media (max-width: 59.99rem) {
+   .prose-rt { font-size: 16.5px; line-height: 1.6; }
+ }
+diff --git a/src/components/Markdown.tsx b/src/components/Markdown.tsx
+index 00aa133..b91004a 100644
+--- a/src/components/Markdown.tsx
++++ b/src/components/Markdown.tsx
+@@ -1,15 +1,66 @@
+ 'use client';
+ 
+-import { memo } from 'react';
++import 'katex/dist/katex.min.css';
++import { memo, useEffect, useMemo, useRef } from 'react';
+ import ReactMarkdown from 'react-markdown';
++import rehypeKatex from 'rehype-katex';
+ import remarkGfm from 'remark-gfm';
++import remarkMath from 'remark-math';
++import { normalizeMath } from '@/lib/client/mathText';
+ 
+-/** Model output rendered as GitHub-flavoured Markdown. Raw HTML is not rendered. */
++/**
++ * GitHub-flavoured Markdown, with:
++ *   - single tildes shown as typed ("~$3.2bn" means "about"); only ~~double~~ strikes through;
++ *   - math only from $$…$$ (after normalizeMath), never from single dollars, so amounts stay amounts.
++ */
++const REMARK = [
++  [remarkGfm, { singleTilde: false }],
++  [remarkMath, { singleDollarTextMath: false }],
++] as const;
++
++/**
++ * KaTeX with its safe defaults: no \href, \url, \includegraphics or HTML
++ * extensions (trust: false), bounded macro expansion, and a readable fallback.
++ * An equation KaTeX can't parse is shown as its original text, in the normal
++ * text colour, instead of an error.
++ */
++const REHYPE = [[rehypeKatex, { trust: false, strict: 'ignore', throwOnError: false, errorColor: 'inherit', output: 'htmlAndMathml', maxExpand: 1000 }]] as const;
++
++/** Model output rendered as Markdown. Raw HTML is not rendered. The stored text is never changed. */
+ export const Markdown = memo(function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
++  const source = useMemo(() => normalizeMath(text), [text]);
++  const ref = useRef<HTMLDivElement>(null);
++
++  // A displayed equation wider than the answer scrolls sideways on its own. Only then is it a
++  // keyboard stop (with a name), so it can be scrolled without a mouse.
++  useEffect(() => {
++    const root = ref.current;
++    if (!root || !root.querySelector('.katex-display')) return;
++    const mark = () => {
++      for (const el of root.querySelectorAll<HTMLElement>('.katex-display')) {
++        const wide = el.scrollWidth > el.clientWidth + 1;
++        if (wide && el.tabIndex !== 0) {
++          el.tabIndex = 0;
++          el.setAttribute('role', 'group');
++          el.setAttribute('aria-label', 'Equation (scrolls sideways)');
++        } else if (!wide && el.hasAttribute('tabindex')) {
++          el.removeAttribute('tabindex');
++          el.removeAttribute('role');
++          el.removeAttribute('aria-label');
++        }
++      }
++    };
++    mark();
++    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(mark) : null;
++    ro?.observe(root);
++    return () => ro?.disconnect();
++  }, [source]);
++
+   return (
+-    <div className={`prose-rt ${streaming ? 'caret' : ''}`}>
++    <div ref={ref} className={`prose-rt ${streaming ? 'caret' : ''}`}>
+       <ReactMarkdown
+-        remarkPlugins={[remarkGfm]}
++        remarkPlugins={REMARK as unknown as Parameters<typeof ReactMarkdown>[0]['remarkPlugins']}
++        rehypePlugins={REHYPE as unknown as Parameters<typeof ReactMarkdown>[0]['rehypePlugins']}
+         components={{
+           a: ({ href, children }) => (
+             <a href={href} target="_blank" rel="noreferrer noopener">
+@@ -18,7 +69,7 @@ export const Markdown = memo(function Markdown({ text, streaming = false }: { te
+           ),
+         }}
+       >
+-        {text}
++        {source}
+       </ReactMarkdown>
+     </div>
+   );
+diff --git a/src/lib/client/mathText.ts b/src/lib/client/mathText.ts
+new file mode 100644
+index 0000000..e0b97e2
+--- /dev/null
++++ b/src/lib/client/mathText.ts
+@@ -0,0 +1,208 @@
++/**
++ * Prepares model output for the Markdown renderer's math support, without
++ * changing what is stored or copied.
++ *
++ * The renderer (remark-math) understands `$$…$$`: on its own lines as a
++ * displayed equation, or inside a line as an inline one. It deliberately does
++ * NOT treat single dollars as math, so "$5 to $10" or "~$3.157bn and ~$628M"
++ * stay money. Models also write math in other ways, which this function turns
++ * into `$$…$$`, and nothing else:
++ *
++ *   - `\[ … \]` (on its own lines, or on one line)  → a displayed equation
++ *   - `$$ … $$` alone on one line                   → a displayed equation
++ *   - `\( … \)` inside a line                        → inline math
++ *   - `$ … $` inside a line, only when it is clearly TeX: the content has a
++ *     command such as `\times` or `\frac`, or `^` / `_`; it starts and ends
++ *     with a non-space; and the closing `$` is not followed by a digit.
++ *     Amounts like "$5 and $10" never qualify.
++ *
++ * Code is never touched: fenced blocks (``` or ~~~), indented code blocks,
++ * inline code spans, and existing `$$…$$` math are copied as they are. An
++ * opening delimiter without its closing one (for example while an answer is
++ * still arriving) is left as typed. Pure, so it is tested directly.
++ */
++
++const FENCE = /^ {0,3}(`{3,}|~{3,})/;
++const TEX_SIGNAL = /\\[A-Za-z]+|[\^_]/;
++
++export function normalizeMath(text: string): string {
++  if (!/[\\$]/.test(text)) return text; // nothing that could be math
++  const lines = text.split('\n');
++  const out: string[] = [];
++  let fence: string | null = null; // the opening fence while inside a fenced code block
++  let prevBlank = true;
++  let prevIndentedCode = false;
++
++  for (let i = 0; i < lines.length; i++) {
++    const line = lines[i];
++    const trimmed = line.trim();
++
++    if (fence) {
++      out.push(line);
++      const m = FENCE.exec(line);
++      if (m && m[1][0] === fence[0] && m[1].length >= fence.length && line.trim() === m[1]) fence = null;
++      prevBlank = false;
++      continue;
++    }
++    const open = FENCE.exec(line);
++    if (open) {
++      fence = open[1];
++      out.push(line);
++      prevBlank = false;
++      continue;
++    }
++    // Indented code block: four spaces or a tab, after a blank line or more indented code.
++    if (/^( {4}|\t)/.test(line) && trimmed && (prevBlank || prevIndentedCode)) {
++      out.push(line);
++      prevIndentedCode = true;
++      prevBlank = false;
++      continue;
++    }
++    prevIndentedCode = false;
++    const indent = line.slice(0, line.length - line.trimStart().length);
++
++    // $$ … $$ alone on one line: a displayed equation.
++    const lone = /^\$\$(.+)\$\$$/.exec(trimmed);
++    if (lone && !lone[1].includes('$$') && lone[1].trim()) {
++      out.push(`${indent}$$`, `${indent}${lone[1].trim()}`, `${indent}$$`);
++      prevBlank = false;
++      continue;
++    }
++
++    // A displayed equation starting this line: \[ … \] (also on one line) or $$ … $$ over several lines.
++    const opener = trimmed.startsWith('\\[') ? '\\[' : trimmed.startsWith('$$') && !trimmed.slice(2).includes('$$') ? '$$' : null;
++    if (opener) {
++      const closer = opener === '$$' ? '$$' : '\\]';
++      let end = -1;
++      for (let j = i; j < lines.length && j < i + 200; j++) {
++        if (j > i && FENCE.test(lines[j])) break;
++        const t = lines[j].trim();
++        const rest = j === i ? t.slice(opener.length) : t;
++        if (j === i && opener === '$$') continue; // $$ on one line is handled above
++        if (j === i && rest.includes(closer) && !rest.endsWith(closer)) break; // "\[x\] and more": inline, below
++        if (rest.endsWith(closer)) {
++          end = j;
++          break;
++        }
++      }
++      if (end >= 0) {
++        const body: string[] = [];
++        for (let j = i; j <= end; j++) {
++          let t = lines[j];
++          if (j === i) t = t.trimStart().slice(opener.length);
++          if (j === end) t = t.trimEnd().slice(0, -closer.length);
++          if (t.trim()) body.push(j === i || j === end ? `${indent}${t.trim()}` : t);
++        }
++        if (body.length) {
++          out.push(`${indent}$$`, ...body, `${indent}$$`);
++          i = end;
++          prevBlank = false;
++          continue;
++        }
++      }
++    }
++
++    out.push(inlineMath(line));
++    prevBlank = !trimmed;
++  }
++  return out.join('\n');
++}
++
++/** Inline conversions on one line, outside code spans and existing $$ math. */
++function inlineMath(line: string): string {
++  if (!/[\\$]/.test(line)) return line;
++  let out = '';
++  let i = 0;
++  while (i < line.length) {
++    const ch = line[i];
++    // Code span: copy through the matching run of backticks.
++    if (ch === '`') {
++      let run = 1;
++      while (line[i + run] === '`') run++;
++      const ticks = '`'.repeat(run);
++      const close = findRun(line, ticks, i + run);
++      if (close < 0) {
++        out += line.slice(i, i + run);
++        i += run;
++        continue;
++      }
++      out += line.slice(i, close + run);
++      i = close + run;
++      continue;
++    }
++    if (ch === '\\') {
++      const next = line[i + 1];
++      if (next === '\\' || next === '$' || next === '`') {
++        out += ch + next; // an escape: keep as it is
++        i += 2;
++        continue;
++      }
++      if (next === '(' || next === '[') {
++        const closer = next === '(' ? '\\)' : '\\]';
++        const end = line.indexOf(closer, i + 2);
++        const inner = end > 0 ? line.slice(i + 2, end) : '';
++        // \( … \) is always math; an inline \[ … \] only when its content is clearly TeX.
++        if (end > 0 && inner.trim() && !inner.includes('$$') && (next === '(' || TEX_SIGNAL.test(inner))) {
++          out += `$$${inner.trim()}$$`;
++          i = end + 2;
++          continue;
++        }
++      }
++      out += ch;
++      i += 1;
++      continue;
++    }
++    if (ch === '$') {
++      if (line[i + 1] === '$') {
++        // Existing inline $$ … $$: copy unchanged.
++        const end = line.indexOf('$$', i + 2);
++        if (end > 0) {
++          out += line.slice(i, end + 2);
++          i = end + 2;
++          continue;
++        }
++        out += '$$';
++        i += 2;
++        continue;
++      }
++      const end = singleDollarEnd(line, i);
++      if (end > 0) {
++        out += `$$${line.slice(i + 1, end)}$$`;
++        i = end + 1;
++        continue;
++      }
++    }
++    out += ch;
++    i += 1;
++  }
++  return out;
++}
++
++function findRun(line: string, ticks: string, from: number): number {
++  let at = line.indexOf(ticks, from);
++  while (at >= 0) {
++    const before = line[at - 1];
++    const after = line[at + ticks.length];
++    if (before !== '`' && after !== '`') return at;
++    at = line.indexOf(ticks, at + 1);
++  }
++  return -1;
++}
++
++/** The index of the `$` closing TeX that opens at `start`, or -1 when it is not clearly TeX (e.g. money). */
++function singleDollarEnd(line: string, start: number): number {
++  const first = line[start + 1];
++  if (!first || /\s/.test(first)) return -1;
++  for (let j = start + 1; j < line.length; j++) {
++    if (line[j] === '\\') {
++      j++;
++      continue;
++    }
++    if (line[j] !== '$') continue;
++    if (line[j + 1] === '$') return -1;
++    const inner = line.slice(start + 1, j);
++    const ok = !/\s/.test(line[j - 1]) && !/\d/.test(line[j + 1] ?? '') && TEX_SIGNAL.test(inner);
++    return ok ? j : -1;
++  }
++  return -1;
++}
+diff --git a/tests/rendering.test.ts b/tests/rendering.test.ts
+new file mode 100644
+index 0000000..0086a81
+--- /dev/null
++++ b/tests/rendering.test.ts
+@@ -0,0 +1,250 @@
++/**
++ * 1.5.0-rc.2: the shared answer renderer (src/components/Markdown.tsx).
++ *   - Equations ($$…$$, \[…\], \(…\), and single-dollar TeX) are typeset with
++ *     KaTeX instead of showing \times, \mathbf{} or $$ as typed.
++ *   - Amounts of money are never mistaken for math.
++ *   - A single tilde ("~$3.157bn", "about") is shown as typed; only ~~double~~
++ *     tildes strike through.
++ *   - Code, links, the no-raw-HTML rule and KaTeX's safe mode are kept, and
++ *     half-written answers (while streaming) never break the page.
++ * Rendered to HTML in Node exactly as React renders it in the browser; no
++ * model is involved. The stored answer text is not touched by any of this.
++ */
++import { createElement } from 'react';
++import { renderToStaticMarkup } from 'react-dom/server';
++import { describe, expect, it } from 'vitest';
++import { Markdown } from '../src/components/Markdown';
++import { normalizeMath } from '../src/lib/client/mathText';
++
++const html = (text: string, streaming = false) => renderToStaticMarkup(createElement(Markdown, { text, streaming }));
++/** What a reader sees: the HTML without KaTeX's hidden TeX source (the <annotation> kept for screen readers and copying). */
++const visible = (h: string) =>
++  h
++    .replace(/<annotation[^>]*>[\s\S]*?<\/annotation>/g, '')
++    .replace(/<[^>]+>/g, ' ')
++    .replace(/&amp;/g, '&')
++    .replace(/&#x27;/g, "'")
++    .replace(/\s+/g, ' ')
++    .trim();
++const count = (h: string, needle: string) => h.split(needle).length - 1;
++
++describe('equations are typeset, not shown as TeX', () => {
++  it('a $$ block with \\mathbf and \\times', () => {
++    const h = html('Position size:\n\n$$\n\\mathbf{N} = 2 \\times 1.5\n$$\n\nDone.');
++    expect(h).toContain('class="katex-display"');
++    expect(h).toContain('<math');
++    expect(h).toContain('mathvariant="bold"');
++    expect(h).toContain('×');
++    expect(visible(h)).not.toMatch(/\\times|\\mathbf|\$\$/);
++  });
++
++  it('$$ … $$ alone on one line is a displayed equation', () => {
++    const h = html('Before.\n\n$$ x = \\frac{a}{b} \\times 100 $$\n\nAfter.');
++    expect(count(h, 'class="katex-display"')).toBe(1);
++    expect(visible(h)).not.toMatch(/\\frac|\$\$/);
++    expect(visible(h)).toMatch(/^Before\..*After\.$/);
++  });
++
++  it('\\[ … \\] over several lines, and on one line', () => {
++    const h = html('\\[\n\\text{Margin} = \\frac{N}{L}\n\\]\n\nand\n\n\\[ R = 1 - p \\]');
++    expect(count(h, 'class="katex-display"')).toBe(2);
++    expect(visible(h)).not.toMatch(/\\\[|\\\]|\\frac|\\text/);
++  });
++
++  it('inline \\( … \\) and inline $$ … $$ stay in the sentence', () => {
++    const h = html('The ratio \\(a^2 + b^2\\) and $$c^2$$ are inline.');
++    expect(h).not.toContain('katex-display');
++    expect(count(h, 'class="katex"')).toBe(2);
++    expect(h.startsWith('<div class="prose-rt "><p>The ratio ')).toBe(true);
++  });
++
++  it('single-dollar math only when it is clearly TeX', () => {
++    const h = html('Here $\\mathbf{v} \\times 2$ is math, but $x$ stays as typed.');
++    expect(count(h, 'class="katex"')).toBe(1);
++    expect(visible(h)).toContain('but $x$ stays as typed.');
++  });
++
++  it('an equation KaTeX cannot read is shown as typed, in the normal text colour', () => {
++    const h = html('$$\n\\frac{1}{\n$$');
++    expect(h).toContain('class="katex-error"');
++    expect(h).toContain('style="color:inherit"');
++    expect(visible(h)).toContain('\\frac{1}{');
++  });
++
++  it('screen readers get MathML; the visual layer is hidden from them', () => {
++    const h = html('$$x^2$$');
++    expect(h).toContain('<span class="katex-mathml"><math');
++    expect(h).toContain('class="katex-html" aria-hidden="true"');
++  });
++});
++
++describe('money is never math', () => {
++  const MONEY = [
++    'It costs $5 to $10.',
++    'Between $1,000 and $2,000, or $3 and $4.',
++    'Revenue of ~$3.157bn and ~$628M, with $50M in fees.',
++    'SOL at $142.50; BTC at $61,200 ($1.2T market cap).',
++    'Fees: $0.25 per trade and $15/month.',
++    'Escaped \\$5 and \\$10 too.',
++  ];
++  for (const text of MONEY) {
++    it(JSON.stringify(text), () => {
++      const h = html(text);
++      expect(h).not.toContain('katex');
++      expect(visible(h)).toBe(text.replace(/\\\$/g, '$'));
++      expect(normalizeMath(text)).toBe(text);
++    });
++  }
++
++  it('money and equations in the same answer', () => {
++    const h = html('At ~$3.157bn the stake is $$0.05 \\times 3.157 = 0.158$$ bn, i.e. ~$158M.');
++    expect(count(h, 'class="katex"')).toBe(1);
++    expect(visible(h)).toMatch(/^At ~\$3\.157bn the stake is .* bn, i\.e\. ~\$158M\.$/);
++  });
++});
++
++describe('tildes', () => {
++  it('several approximation amounts in one answer are shown as typed, never crossed out', () => {
++    const text = [
++      'BTC treasury: ~$3.157bn at cost, now ~$3.4bn.',
++      'SOL exposure is ~$628M, roughly ~19% of the total, and fees run ~$2.1M a year.',
++      '',
++      '- Funding: ~0.01% per 8h',
++      '- Drawdown limit: ~$50M (~1.5%)',
++    ].join('\n');
++    const h = html(text);
++    expect(h).not.toContain('<del');
++    expect(h).not.toContain('<s>');
++    for (const amount of ['~$3.157bn', '~$3.4bn', '~$628M', '~19%', '~$2.1M', '~0.01%', '~$50M', '(~1.5%)']) expect(visible(h)).toContain(amount);
++  });
++
++  it('a single tilde pair around words is also shown as typed', () => {
++    const h = html('This is ~not crossed out~ at all.');
++    expect(h).not.toContain('<del');
++    expect(visible(h)).toBe('This is ~not crossed out~ at all.');
++  });
++
++  it('double tildes still strike through, also next to approximation tildes', () => {
++    const h = html('Target ~~$4bn~~ revised to ~$3.157bn.');
++    expect(h).toContain('<del>$4bn</del>');
++    expect(count(h, '<del>')).toBe(1);
++    expect(visible(h)).toContain('~$3.157bn');
++  });
++});
++
++describe('everything else is kept', () => {
++  it('code blocks and inline code are shown exactly as written', () => {
++    const text = 'Run:\n\n```python\nx = "$$ \\\\times $$" # ~approx~\nprint(f"${x}")\n```\n\nand `\\(not math\\)` and `$5 ~ $6`.';
++    const h = html(text);
++    expect(h).not.toContain('katex');
++    expect(h).not.toContain('<del');
++    expect(h).toContain('<pre><code class="language-python">x = &quot;$$ \\\\times $$&quot; # ~approx~\nprint(f&quot;${x}&quot;)\n</code></pre>');
++    expect(h).toContain('<code>\\(not math\\)</code>');
++    expect(h).toContain('<code>$5 ~ $6</code>');
++  });
++
++  it('indented code is kept', () => {
++    const h = html('Example:\n\n    total = \\(a\\) + $$b$$\n');
++    expect(h).toContain('<pre><code>total = \\(a\\) + $$b$$\n</code></pre>');
++  });
++
++  it('links open safely in a new tab', () => {
++    const h = html('See [the docs](https://example.com/a?b=1) and $$x^2$$.');
++    expect(h).toContain('<a href="https://example.com/a?b=1" target="_blank" rel="noreferrer noopener">the docs</a>');
++  });
++
++  it('raw HTML from a model is not rendered', () => {
++    const h = html('Hello <script>alert(1)</script> <b onclick="x()">bold</b> <img src=x onerror=y>');
++    expect(h).not.toMatch(/<script|<b[ >]|<img/); // no element is created; the text is shown escaped, as before
++    expect(h).toContain('&lt;script&gt;');
++  });
++
++  it("KaTeX's safe mode: no links, images or HTML from inside an equation", () => {
++    const h = html('$$\\href{javascript:alert(1)}{click} \\url{https://evil.example} \\includegraphics{x.png} \\htmlClass{x}{y}$$');
++    // The TeX source stays only as the hidden annotation text; nothing from it becomes a link, image or class.
++    const rendered = h.replace(/<annotation[^>]*>[\s\S]*?<\/annotation>/g, '');
++    expect(rendered).not.toMatch(/<a |href=|javascript:|<img|class="x"/);
++  });
++
++  it('tables, lists and headings still render', () => {
++    const h = html('## Plan\n\n| Asset | Size |\n|---|---|\n| BTC | ~$3.157bn |\n\n1. one\n2. two');
++    expect(h).toContain('<h2>Plan</h2>');
++    expect(h).toContain('<td>~$3.157bn</td>');
++    expect(h).toContain('<ol>');
++  });
++});
++
++describe('answers still arriving (streaming)', () => {
++  const FULL = [
++    'The notional is \\(N = 2 \\times 1.5\\) bn at ~$3.157bn.',
++    '',
++    '\\[',
++    '\\text{Margin} = \\frac{N}{L} = \\mathbf{0.75}',
++    '\\]',
++    '',
++    '$$',
++    'R = 1 - p^{2}',
++    '$$',
++    '',
++    '```',
++    'code $$ here',
++    '```',
++    'Done: ~~old~~ new, ~$628M.',
++  ].join('\n');
++
++  it('every partial version renders without an error, and never strikes through an approximation', () => {
++    for (let n = 1; n <= FULL.length; n += 3) {
++      const part = FULL.slice(0, n);
++      const h = html(part, true);
++      expect(h.startsWith('<div class="prose-rt caret">')).toBe(true);
++      expect(h).not.toMatch(/<del>(?!old<\/del>)/);
++    }
++  });
++
++  it('an unfinished inline equation is shown as typed until its closing delimiter arrives', () => {
++    // (Markdown shows an escaped bracket without its backslash, as it always has.)
++    expect(visible(html('The notional is \\(N = 2 \\times', true))).toBe('The notional is (N = 2 \\times');
++    expect(html('The notional is \\(N = 2 \\times 1.5\\) bn', true)).toContain('class="katex"');
++  });
++
++  it('the finished answer has all three equations typeset', () => {
++    const h = html(FULL);
++    expect(count(h, 'class="katex"')).toBe(3);
++    expect(count(h, 'class="katex-display"')).toBe(2);
++    expect(h).toContain('<del>old</del>');
++    expect(visible(h)).toContain('~$628M');
++    expect(h).toContain('<pre><code>code $$ here\n</code></pre>');
++  });
++});
++
++describe('what is stored and copied is the original text', () => {
++  it('normalizeMath returns a new string and leaves text without math untouched', () => {
++    const original = 'Plain text with ~$3.157bn and `code`.';
++    expect(normalizeMath(original)).toBe(original);
++  });
++
++  it('Copy copies the stored answer, not the rendered page', async () => {
++    const fs = await import('node:fs');
++    const src = fs.readFileSync('src/components/b/Answer.tsx', 'utf8');
++    expect(src).toMatch(/navigator\.clipboard\.writeText\(message\.content\)/);
++    expect(src).toMatch(/<Markdown text=\{message\.content\}/);
++  });
++});
++
++describe('normalizeMath: only the delimiters change, nothing else', () => {
++  const CASES: [string, string][] = [
++    ['Notional: \\[ N = 2 \\times 1.5 \\]', 'Notional: $$N = 2 \\times 1.5$$'],
++    ['\\[\n\\frac{N}{L}\n\\]\nafter', '$$\n\\frac{N}{L}\n$$\nafter'],
++    ['$$ E = mc^2 $$', '$$\nE = mc^2\n$$'],
++    ['TeX $\\mathbf{v} = 3$ but not $5 and $6, nor $x$.', 'TeX $$\\mathbf{v} = 3$$ but not $5 and $6, nor $x$.'],
++    ['```\n$$ keep \\(code\\) $\\times$ $$\n```\nand `\\(span\\)` and \\(real\\)', '```\n$$ keep \\(code\\) $\\times$ $$\n```\nand `\\(span\\)` and $$real$$'],
++    ['    indented \\(code\\)\n\npara \\(x\\)', '    indented \\(code\\)\n\npara $$x$$'],
++    ['$$a$$ and $$b$$ inline', '$$a$$ and $$b$$ inline'],
++    ['\\$5 escaped and \\\\(not math\\\\)', '\\$5 escaped and \\\\(not math\\\\)'],
++    ['arr\\[0\\] index', 'arr\\[0\\] index'],
++    ['Streaming \\( x = ', 'Streaming \\( x = '],
++    ['\\[ x = 1', '\\[ x = 1'],
++    ['- item with \\(a^2\\)\n  - nested $$b$$', '- item with $$a^2$$\n  - nested $$b$$'],
++  ];
++  for (const [input, expected] of CASES) it(JSON.stringify(input), () => expect(normalizeMath(input)).toBe(expected));
++});
+-- 
+2.43.0
+

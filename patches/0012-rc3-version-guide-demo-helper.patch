@@ -1,0 +1,390 @@
+From 1e54bdbea30e15f5a83d018a2d31a1df1370bd9c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 13 Oct 2026 19:14:57 -0700
+Subject: [PATCH 12/12] Round Table 1.5.0-rc.3: version, guide, checklist, demo
+ helper
+
+Version 1.5.0-rc.3. README, RC-SETUP-MAC.md (coming from rc.2, one
+check for each fix) and the checklist describe the two fixes.
+scripts/demo-retry-check.mjs sets up the audit-Retry case in the
+simulated demo's own data (.demo-data) so it can be seen by hand. Before
+it sends anything it checks that the server is simulated and that its
+conversations are the ones in this folder's .demo-data.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ MANUAL-TEST-CHECKLIST.md          |  19 +++++-
+ RC-SETUP-MAC.md                   |  54 +++++++++++----
+ README.md                         |  20 +++++-
+ SETUP-MAC.md                      |   2 +-
+ package-lock.json                 |   4 +-
+ package.json                      |   2 +-
+ scripts/demo-retry-check.mjs      | 106 ++++++++++++++++++++++++++++++
+ src/lib/connections/grok-build.ts |   2 +-
+ 8 files changed, 185 insertions(+), 24 deletions(-)
+ create mode 100644 scripts/demo-retry-check.mjs
+
+diff --git a/MANUAL-TEST-CHECKLIST.md b/MANUAL-TEST-CHECKLIST.md
+index 4ddeaf8..f13559c 100644
+--- a/MANUAL-TEST-CHECKLIST.md
++++ b/MANUAL-TEST-CHECKLIST.md
+@@ -1,6 +1,6 @@
+-# Round Table 1.5.0-rc.2: manual test checklist (real plans)
++# Round Table 1.5.0-rc.3: manual test checklist (real plans)
+ 
+-For the test copy at **http://127.0.0.1:3200** (see [RC-SETUP-MAC.md](RC-SETUP-MAC.md)). It takes about 15 minutes and sends **13 requests** (6 to ChatGPT, 7 to Claude), or 16 with the optional steps, all on your plans. Use short, harmless questions. For each step, tick **Pass**, or write down what you saw, with the exact text on screen.
++For the test copy at **http://127.0.0.1:3200** (see [RC-SETUP-MAC.md](RC-SETUP-MAC.md)). It takes about 15 minutes and sends **13 requests** (6 to ChatGPT, 7 to Claude), or 17 with the optional steps, all on your plans. Use short, harmless questions. For each step, tick **Pass**, or write down what you saw, with the exact text on screen.
+ 
+ ## 0. Ready
+ 
+@@ -79,6 +79,21 @@ Ask everyone: *What is today's top news headline?*
+ 
+ - [ ] Each model says it can't check current news, or answers from its own knowledge without claiming a live lookup. If one claims it searched, note the words: Round Table gave it no web access.
+ 
++## 10. Code stays as written (optional, 1 request)
++
++**New question** → **Choose models** → tick **ChatGPT** only → ask:
++
++````
++Reply with only these three lines, exactly as written, and nothing else:
++> ```
++> \(x^2\) and $a^2$
++> ```
++````
++
++- [ ] The quoted code box shows `\(x^2\) and $a^2$` exactly: no typeset *x²*, no `$$x^2$$`. (If ChatGPT rewrites the lines, ask once more: what matters is that a code box shows its text as written.)
++
++The Retry fix for audits can't be reached from the app's buttons; check it for free in the demo, as in RC-SETUP-MAC.md, section 5, check 5.
++
+ ## Afterwards
+ 
+ - [ ] In the test copy: no answer shows *Paid API*, and Settings shows no paid-usage warning.
+diff --git a/RC-SETUP-MAC.md b/RC-SETUP-MAC.md
+index d95c4cf..9987a89 100644
+--- a/RC-SETUP-MAC.md
++++ b/RC-SETUP-MAC.md
+@@ -1,11 +1,16 @@
+-# Round Table 1.5.0-rc.2: test it with your real plans, next to your installed app
++# Round Table 1.5.0-rc.3: test it with your real plans, next to your installed app
+ 
+-This is a **release candidate for controlled testing**, not the installation. It runs **next to** your installed Round Table 1.4.3, in its own folder, on its own address (**http://127.0.0.1:3200**), with a **fresh test data folder** of its own. It is the Concept B layout you approved, as in rc.1, with three fixes from your BTC/SOL paper test and no redesign:
++This is a **release candidate for controlled testing**, not the installation. It runs **next to** your installed Round Table 1.4.3, in its own folder, on its own address (**http://127.0.0.1:3200**), with a **fresh test data folder** of its own. It is the Concept B layout you approved, as in rc.1, with no redesign. rc.2 brought three fixes from your BTC/SOL paper test:
+ 
+ 1. **Red Team: audit the answers**, a new full-answer review in *Combine & challenge*, separate from *Red Team: challenge the idea*.
+ 2. **Readable equations** in answers, instead of `\times`, `\mathbf{}` and `$$`.
+ 3. **Approximation tildes** (`~$3.157bn`) are shown as typed instead of crossing text out.
+ 
++rc.3 adds two fixes for edge cases found by the independent checks:
++
++4. **Code is shown as plain Markdown shows it**, also inside quotes and lists, and in code spans that run over two lines. Equations no longer change it: the Markdown reader now reads equations itself, in the same pass as code, instead of rc.2 rewriting the answer first, and a final check compares the code with plain Markdown's wherever an equation could affect it.
++5. **Retry never turns a complete audit into a partial one by itself.** If an audit no longer fits in one request, Retry sends nothing, says why, and lets you choose.
++
+ One simple check for each is in [section 5](#5-one-check-for-each-fix).
+ 
+ **It is not simulated.** Once ChatGPT and Claude are connected in this copy, every question and tool sends real requests to your **ChatGPT plan** and **Claude plan**, and they count toward those plans' usage limits. Use short, low-stakes questions.
+@@ -30,17 +35,17 @@ One simple check for each is in [section 5](#5-one-check-for-each-fix).
+ 
+ ---
+ 
+-## Coming from rc.1
++## Coming from rc.2 (or rc.1)
+ 
+-- **rc.2 goes in a new folder of its own.** Your rc.1 folder, with its `test-data`, conversations and ChatGPT sign-in, stays exactly as it is.
+-- **Both use port 3200.** Stop the rc.1 test copy first (Control + C in its window), or start rc.2 on another port with `npm run rc -- --port 3300`.
+-- **Optional: your BTC/SOL test conversations in rc.2.** This makes the checks in section 5 quick, and viewing them sends nothing. With rc.1 stopped, and **before** rc.2 starts for the first time, in Window T (step 3) after the `cd`:
++- **rc.3 goes in a new folder of its own.** Your rc.2 (and rc.1) folder, with its `test-data`, conversations and ChatGPT sign-in, stays exactly as it is.
++- **They all use port 3200.** Stop the rc.2 test copy first (Control + C in its window), or start rc.3 on another port with `npm run rc -- --port 3300`.
++- **Optional: your test conversations in rc.3.** This makes checks 1 to 3 in section 5 quick, and viewing them sends nothing. With rc.2 stopped, and **before** rc.3 starts for the first time, in Window T (step 3) after the `cd`:
+ 
+   ```
+-  mkdir -p test-data && cp ~/Documents/round-table-1.5.0-rc.1/test-data/round-table.db* test-data/
++  mkdir -p test-data && cp ~/Documents/round-table-1.5.0-rc.2/test-data/round-table.db* test-data/
+   ```
+ 
+-  (Change the path if your rc.1 folder is elsewhere.) This copies only the conversations and settings, **not** the ChatGPT sign-in: in rc.2, use *Continue with ChatGPT* once (step 4). Don't copy the whole `test-data` folder, because two copies sharing one ChatGPT sign-in can end up signed out. rc.1 is not changed and can still open its own data; rc.2 makes no change to the database's structure.
++  (Change the path if your rc.2 folder is elsewhere, or use your rc.1 folder's path instead.) This copies only the conversations and settings, **not** the ChatGPT sign-in: in rc.3, use *Continue with ChatGPT* once (step 4). Don't copy the whole `test-data` folder, because two copies sharing one ChatGPT sign-in can end up signed out. The folder you copy from is not changed and can still open its own data; rc.3 makes no change to the database's structure.
+ 
+ ## 1. Before you start (2 minutes)
+ 
+@@ -50,15 +55,15 @@ One simple check for each is in [section 5](#5-one-check-for-each-fix).
+ 
+ ## 2. Unpack it in its own folder
+ 
+-1. Double-click **round-table-1.5.0-rc.2.zip**. You get a folder called **round-table-1.5.0-rc.2**.
+-2. Move it to **Documents**, for example. Keep it apart from your installed Round Table, the rc.1 folder and any preview folder. Don't copy anything between them, except as described in *Coming from rc.1* above.
++1. Double-click **round-table-1.5.0-rc.3.zip**. You get a folder called **round-table-1.5.0-rc.3**.
++2. Move it to **Documents**, for example. Keep it apart from your installed Round Table, the rc.1 and rc.2 folders and any preview folder. Don't copy anything between them, except as described in *Coming from rc.2* above.
+ 
+ ## 3. Install and start it (a new Terminal window)
+ 
+ Leave the window that runs your installed Round Table alone.
+ 
+ 1. In Terminal, press **⌘N** for a new window. Call it **Window T** (for test).
+-2. Type `cd ` (with a space), drag the **round-table-1.5.0-rc.2** folder onto the window, and press Return.
++2. Type `cd ` (with a space), drag the **round-table-1.5.0-rc.3** folder onto the window, and press Return.
+ 3. Type this and press Return (once; it takes a minute or two):
+ 
+    ```
+@@ -71,7 +76,7 @@ Leave the window that runs your installed Round Table alone.
+    npm run rc
+    ```
+ 
+-   The first time, it builds the app (about a minute). Then it says **Round Table 1.5.0-rc.2 (test copy, real models) is running at http://127.0.0.1:3200** and names its test data folder. Open **http://127.0.0.1:3200** in Safari or Chrome.
++   The first time, it builds the app (about a minute). Then it says **Round Table 1.5.0-rc.3 (test copy, real models) is running at http://127.0.0.1:3200** and names its test data folder. Open **http://127.0.0.1:3200** in Safari or Chrome.
+ 
+    There is **no** gold *Simulated mode* bar: that is how you tell it apart from the demo.
+ 
+@@ -88,13 +93,34 @@ Click the **gear** (Settings), section **Your subscriptions**:
+ 
+ ## 5. One check for each fix
+ 
+-1. **Red Team: audit the answers covers whole answers.** Open your BTC/SOL question (copied from rc.1), or any question with long answers from two models, then **Combine & challenge** → the card **Red Team: audit the answers**. Before you press anything, it lists your question (and any later messages you wrote on it) and each answer with its full length, every one marked **complete**, and says *2 requests. Nothing is cut.* Looking sends nothing. To try it, press **Run Red Team: audit the answers** (2 requests on your plans): each result is labelled **Red Team audit · complete** and says *Complete: the question and all 2 answers … were sent in full*.
++rc.2's three fixes:
++
++1. **Red Team: audit the answers covers whole answers.** Open your BTC/SOL question (copied from rc.2 or rc.1), or any question with long answers from two models, then **Combine & challenge** → the card **Red Team: audit the answers**. Before you press anything, it lists your question (and any later messages you wrote on it) and each answer with its full length, every one marked **complete**, and says *2 requests. Nothing is cut.* Looking sends nothing. To try it, press **Run Red Team: audit the answers** (2 requests on your plans): each result is labelled **Red Team audit · complete** and says *Complete: the question and all 2 answers … were sent in full*.
+ 2. **Equations are readable.** In the **Answers** tab of the same question, formulas show as typeset math (fractions, × signs, bold), with no `\times`, `\mathbf{}` or `$$` left visible.
+ 3. **Approximation tildes are not crossed out.** In the same answers, amounts such as **~$3.157bn** and **~$628M** keep their tilde and are not struck through.
+ 
+ Without the BTC/SOL conversations, checks 2 and 3 also work for free in the simulated demo (`npm run demo`). Ask `Formula: $$ N = 2 \times 1.5 $$ costs ~$3.157bn and ~$628M, not ~~$4bn~~`. The sample answers quote that line: the formula is typeset, both amounts keep their tilde, and only *$4bn* is crossed out.
+ 
+-For a fuller run with your plans, use **[MANUAL-TEST-CHECKLIST.md](MANUAL-TEST-CHECKLIST.md)**: 13 requests, about 15 minutes. Note anything unexpected, with the exact text on screen.
++rc.3's two fixes:
++
++4. **Code is shown exactly as written** (1 request, on your ChatGPT plan). **New question** → **Choose models** → tick **ChatGPT** only → ask:
++
++   ````
++   Reply with only these three lines, exactly as written, and nothing else:
++   > ```
++   > \(x^2\) and $a^2$
++   > ```
++   ````
++
++   In the answer, the quoted code box shows `\(x^2\) and $a^2$` exactly as typed: no typeset *x²*, and no `$$x^2$$` (rc.2 showed `$$x^2$$` here). If ChatGPT doesn't repeat the lines as asked, for example it puts them in a box of its own, ask once more; what matters is that any code box shows its text exactly as written. **Copy** still copies the answer exactly.
++5. **Retry never turns a complete audit partial by itself** (free, in the simulated demo). You can't reach this case from the app's buttons: Retry is only offered on a stopped or failed result, and real answers stay far below one request's 200,000 characters. A small helper sets it up in the demo's own data:
++   - In a new Terminal window, `cd` into this folder as in step 3, then `npm run demo` (address 3100; it runs next to the test copy and sends nothing). Leave it running.
++   - In another window, `cd` into this folder again, then `node scripts/demo-retry-check.mjs`. It asks a simulated question, runs a complete audit, marks ChatGPT's audit result as stopped and makes Claude's answer 199,000 characters long, and prints an address.
++   - Open that address. ChatGPT's stopped audit result has no plain Retry button. It says **Can't retry it as it was**, explains that Claude's answer has grown to 199,000 characters, and offers **Retry as a partial audit** and **Audit each answer separately instead**. Looking sends nothing.
++   - Press **Retry as a partial audit**: the result is labelled **Partial Red Team audit** and says *Retried as a partial audit, as you chose.*
++   - Stop the demo with Control + C. `npm run demo:reset` deletes its data if you want a fresh start.
++
++For a fuller run with your plans, use **[MANUAL-TEST-CHECKLIST.md](MANUAL-TEST-CHECKLIST.md)**: 13 requests, about 15 minutes (17 with the optional steps, which include check 4). Note anything unexpected, with the exact text on screen.
+ 
+ ## 6. Stop, start again, finish
+ 
+diff --git a/README.md b/README.md
+index 0a36eb8..72436f2 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,19 @@ It is a single-user, local app for your Mac: Next.js + SQLite, nothing in the cl
+ 
+ **Round Table uses the subscriptions you already pay for.** Members answer through your ChatGPT plan and your Claude plan by default, not through paid developer API keys. Round Table never switches to paid API usage on its own. → **Mac setup guide: [SETUP-MAC.md](SETUP-MAC.md).**
+ 
++## 1.5.0-rc.3: two edge cases from the independent checks
++
++**Still a release candidate, run as a separate test copy** ([RC-SETUP-MAC.md](RC-SETUP-MAC.md)). It is rc.2 with two focused fixes, and no redesign:
++
++- **Equations never change code.** rc.2 rewrote an answer's text before reading it (turning `\(…\)`, `\[…\]` and TeX in `$…$` into `$$…$$`), and rewriting text before the Markdown reader has seen it could change code: a code block inside a quote, indented code inside a quote, or a code span running over two lines could show `\(x^2\)` as `$$x^2$$`. Now the Markdown reader itself recognises those delimiters, in the same pass and by the same rules as code (as it already did for `$$`), so nothing inside code is read as math, and the answer's text is not rewritten. Code in quotes, lists, nested fences, indented blocks and code spans over several lines is shown as plain Markdown shows it.
++  - What can't be an equation isn't one: a displayed equation never closed (still being written, or forgotten), or holding a backtick, a code fence or a line that would be code; an inline `$$…$$` holding a backtick. That part is read as plain Markdown would read it, delimiters shown as typed.
++  - A final check backs this up. Where an equation could change what is code (a displayed one not set off by blank lines, or with a line Markdown could read as a list item, heading or quote; an inline one next to a link, raw HTML or a web address in a paragraph with a backtick; either holding a footnote reference) and the answer has anything code can come from, the code about to be shown, footnotes included, is compared with the code plain Markdown shows. Code blocks and code spans are compared as the page shows them. If they differ, in some layout the reading above doesn't cover, the equation before the difference is shown as typed instead; if a few rounds don't settle it, the whole answer is shown as plain Markdown shows it, every equation as typed. Reading again is limited to about eight times the answer's length. In the random documents built to break this (see the verification report), the code always matched plain Markdown.
++  - Two exceptions are read more simply: an answer whose lines end in a lone carriage return (old Mac style), or one that holds nearly every private-use character, is not read again; only the final check applies, and an unclosed displayed equation there makes the answer show as plain Markdown. As in rc.2 (and on GitHub), a fenced block labelled `math` is typeset as an equation.
++  - The same equations are typeset as in rc.2, including `$$` closed at the end of its last line, blank lines inside an equation, and several equations on consecutive lines. Money, tildes, streaming, KaTeX's safe mode, the stored text and **Copy** are unchanged. Rendering timings are in the verification report.
++- **Retry never turns a complete audit partial by itself.** If, since an audit was sent, an answer it audits has grown past what one request carries (or no longer has finished text), Retry sends nothing and clears nothing. The card says why and offers the choices that are valid then: **Retry as a partial audit** (1 request, cut to fit, labelled partial and as your choice), or **Audit each answer separately instead** (a new audit of the same question, each answer complete; the old result stays). The server checks the same before anything is sent. A later Retry of a result you sent partial is checked again: it goes complete if it fits again; otherwise you choose again.
++
++No new packages are installed. `remark-math` is replaced by the two packages it consists of (`micromark-extension-math`, `mdast-util-math`, same versions), and four helpers of the Markdown reader that were already installed (`mdast-util-from-markdown`, `micromark-factory-space`, `micromark-util-character`, `micromark-util-types`) and `unified` are now listed directly, because `src/lib/client/tex.ts` uses them. The lockfile installs exactly the packages rc.2 installed, minus `remark-math`. What was tested and what wasn't: [VERIFICATION-1.5.0-rc.3.md](VERIFICATION-1.5.0-rc.3.md).
++
+ ## 1.5.0-rc.2: three fixes from the first real-model test
+ 
+ **Still a release candidate, run as a separate test copy** ([RC-SETUP-MAC.md](RC-SETUP-MAC.md)). It is rc.1 with three focused fixes from a real BTC/SOL paper test, and no redesign:
+@@ -427,8 +440,9 @@ The suite focuses on the dangerous bugs — the wrong provider receiving a messa
+ - 1.5.0 preview tests:
+   - **`routing-patch.test.ts`** — the two routing fixes, through the real planner, the real executor and the request schema (see [ROUTING-PATCH.md](ROUTING-PATCH.md)).
+   - **`context-honesty.test.ts`** (preview.2) — a 31,000-character answer is cut to 30,000 for the Chairman and Details says so; over the Chairman's 200,000-character budget the oldest answer is left out (the question is kept) and Details lists it; 45 follow-ups put 48 answers in the Chairman's context (no 40-answer limit, and no text claims one); a Claude-only follow-up is part of a later ChatGPT question's context, as the corrected wording says; Details never guesses (no record → *not recorded*; a deleted message → *gone*).
+-  - **`red-team-audit.test.ts`** (1.5.0-rc.2) — the audit with an 11,400- and a 22,864-character answer gets every complete answer, the complete question and your later messages, never the reply to a follow-up; "challenge the idea" still gets about 3,000 characters of each; a failed answer is named; nothing from another question or a later unrelated question is included; over 200,000 characters a complete audit is refused before sending, "separate" sends one complete answer per request, a partial audit is cut to fit and labelled partial, and a Retry after an answer grew is labelled partial; repeats and included earlier critiques are disclosed; the API accepts only the audit options.
+-  - **`rendering.test.ts`** (1.5.0-rc.2) — equations in every delimiter style, money never treated as math, single tildes as typed, double tildes struck, code, links, raw HTML, KaTeX's safe mode, every partial version of a streamed answer, and the delimiter rules.
++  - **`red-team-audit.test.ts`** (1.5.0-rc.2) — the audit with an 11,400- and a 22,864-character answer gets every complete answer, the complete question and your later messages, never the reply to a follow-up; "challenge the idea" still gets about 3,000 characters of each; a failed answer is named; nothing from another question or a later unrelated question is included; over 200,000 characters a complete audit is refused before sending, "separate" sends one complete answer per request, a partial audit is cut to fit and labelled partial; repeats and included earlier critiques are disclosed; the API accepts only the audit options. rc.3: a Retry of a complete or one-answer audit that no longer fits (or has lost an answer) sends no request and leaves the result and its record unchanged; it is sent partial only when chosen, labelled as your choice; a later Retry of it is checked again (complete if it fits again, otherwise blocked again); *each answer separately* audits the same question even after a newer one, and is offered only with two or more answers; a request planned complete is checked again immediately before it is sent.
++  - **`rendering.test.ts`** (1.5.0-rc.2) — equations in every delimiter style, money never treated as math, single tildes as typed, double tildes struck, code, links, raw HTML, KaTeX's safe mode, every partial version of a streamed answer, and the delimiter rules. rc.3: code reads exactly as plain Markdown reads it in quoted and nested fences, fences inside longer fences, indented code in quotes and lists, code spans over two lines (also in quotes and lists), code spans in tables, and code after an unclosed `$$`; the cases found by the independent reviews (an unmatched `$$` before a code span, a `$$` inside a two-line code span, an indented line after a displayed equation, more than 20 unclosed `$$` blocks, a shorter closing `$$`, an equation line starting with an operator, consecutive equations, `$$` closed at the end of a line, blank lines inside an equation, nothing left over in an image's description, displays indented or quoted with an indented line after a blank one, list items started inside an equation in a quote or list item, rarer layouts the final check catches, an inline equation next to a link, raw HTML or a web address, footnotes, Windows and old-Mac line endings, a byte-order mark, link definitions, a tab after a quote marker, answers holding private-use characters, a code block and a code span with the same text, and unusual layouts that must stay quick); which delimiters are equations, now that the parser reads them; equations never holding a backtick or a fence, and a blank line only where no code follows it; and seeded random documents compared with plain Markdown: 400 without `$$`, 400 with `$$` anywhere, every growing part of 20 more, 600 with a displayed equation in quotes and list items laid out every which way, and every growing part of 30 of those.
++  - **`audit-retry-api.test.ts`** (1.5.0-rc.3) — the same Retry through `POST /api/turn` in simulated mode: refused with its reason (409) before any stream, with nothing changed; `partial` accepted only for an audit; sent once, cut and recorded as your choice when chosen.
+   - **`rc-candidate.test.ts`** (1.5.0-rc.1) — `npm run rc`'s environment: normal mode, its own `test-data` folder and port 3200, no simulated-mode, data-folder or endpoint settings and no API keys from the environment (only the locations of your own `claude` / `grok` programs are kept); ports 3000 and 3100 are refused; the demo stays simulated in `.demo-data` on 3100. No provider's request carries tools or web search, Claude Code keeps its no-tools switches, and the ask form says so. Gemini and DeepSeek appear in no seat, provider, screen or logo, and `@Gemini` / `@DeepSeek` are refused.
+   - **`send-record.test.ts`** (preview.3) — summarize a 33,599-character Claude answer, then retry Claude with a 21-character replacement: the summary's record still says 30,000 of 33,599 characters, and that message is reported as replaced, not as the new text. A record that no longer matches its own answer (e.g. retried by an older version) is not used; a failed retry keeps the record of what it sent; a database as preview.2 left it gets migration 3 only and its answers read *not recorded*; a malformed record is ignored. Summarize three 50,000-character answers, add a round of three 90,000-character answers, retry the old summary: it gets its three original answers again and nothing from the later round. A Chairman asked with a new round still gets that round on Retry. The attached-messages heading is *Referenced messages*, never *included in full*.
+   - **`concept-b-lib.test.ts`** — how a conversation is arranged into questions (follow-ups and results under the right question, also after a newer question), the picker, billing wording and paid-API warnings, which notes are shown, and the "what each tool uses" explanations, checked against what `buildContext()` really sends.
+@@ -439,7 +453,7 @@ The suite focuses on the dangerous bugs — the wrong provider receiving a messa
+     - `b-keyboard` — the ask form by keyboard only (radio group, tiles, Chairman switch, Ctrl+Enter), panes that scroll from the keyboard, the More menu and follow-up box with Escape, choosing a question in the question switcher (focus on its heading) and an action in the More menu (focus on the new result), History (Enter on a question, Escape) and Settings as modal dialogs, the skip link.
+     - `b-layout` — at 1440, 1280, 1024, 768, 390 and 360 px: no sideways scrolling and nothing cut off in the bars, readable panes that scroll on their own, and on phones the tab bar, Previous / Next, the follow-up box and the Ask button staying on screen (also with the window shortened as for an on-screen keyboard). With `ROUND_TABLE_AXE` pointing to axe-core's `axe.min.js`, an accessibility scan of the answers, tools and ask form must find no serious or critical issues.
+     - `b-settings` — Settings closes with Escape, *Close* or *Cancel* and returns focus; Escape discards unsaved edits; a fresh install with nothing connected; a paid-API seat (dummy key, never used) warned about before asking.
+-    - `b-audit-render` (1.5.0-rc.2) — the audit card before sending (lengths, *complete*, request count), results labelled complete from the record, repeat and earlier-critique disclosures, the over-limit warning with both alternatives on desktop and phone, and a partial audit labelled partial; equations, money, tildes, code, links and Copy in a saved answer on desktop and phone with an accessibility scan; an answer still arriving.
++    - `b-audit-render` (1.5.0-rc.2) — the audit card before sending (lengths, *complete*, request count), results labelled complete from the record, repeat and earlier-critique disclosures, the over-limit warning with both alternatives on desktop and phone, and a partial audit labelled partial; equations, money, tildes, code, links and Copy in a saved answer on desktop and phone with an accessibility scan; an answer still arriving. rc.3: code in quotes and lists, quoted indented code and a two-line code span shown as written on desktop and phone; a stopped complete audit whose answer grew past the limit shows why and both choices instead of Retry, sends nothing while you look (the page's requests are counted), and is sent partial only after you choose it.
+     - `b-plans` (1.5.0-rc.1, **normal mode against stand-ins**, not real accounts) — Round Table not simulated, with its ChatGPT-plan connection pointed at a local stand-in that follows OpenAI's documented sign-in and Responses API, and its Claude-plan connection at a stand-in `claude` already signed in. In the browser: Claude is connected through the existing Claude Code sign-in; *Continue with ChatGPT* opens the stand-in's page and the card turns Connected; independent answers, a follow-up, Debate, Synthesize, Consensus, Red Team and Final Verdict run on the plans (Details: *Your ChatGPT plan*); Stop ends the Claude Code process and keeps what arrived; Retry asks again on the plan; a plan limit fails with its reason. A dummy API key is saved and never used, and no request carries tools.
+     - `b-details` (preview.3) — Details in the browser: a fresh summary lists each message as *complete* or *first … of … characters*; after an earlier answer's text is replaced in the test's own throwaway database (as Retry does), the summary still shows the recorded figures, says *replaced since (Retry)* and shows no excerpt of the new text; an answer with no record says *Not recorded.*
+ 
+diff --git a/SETUP-MAC.md b/SETUP-MAC.md
+index 0d1275e..8fde0d3 100644
+--- a/SETUP-MAC.md
++++ b/SETUP-MAC.md
+@@ -1,6 +1,6 @@
+ # Round Table 1.4.4 — setup on your Mac
+ 
+-> **Testing the 1.5.0 release candidate (1.5.0-rc.2)?** Don't use this guide for it: it would replace your installed app. Follow [RC-SETUP-MAC.md](RC-SETUP-MAC.md) instead. The test copy runs in its own folder, on port 3200, with its own test data, next to your installed Round Table.
++> **Testing the 1.5.0 release candidate (1.5.0-rc.3)?** Don't use this guide for it: it would replace your installed app. Follow [RC-SETUP-MAC.md](RC-SETUP-MAC.md) instead. The test copy runs in its own folder, on port 3200, with its own test data, next to your installed Round Table.
+ >
+ > **Trying the 1.5.0 preview (Concept B)?** Don't use this guide for it: it would replace your installed app. Follow [PREVIEW-SETUP-MAC.md](PREVIEW-SETUP-MAC.md) instead. The preview runs simulated, in its own folder and on its own port, next to your installed Round Table. This guide stays as it is for the 1.4.4 release you use today.
+ 
+diff --git a/package-lock.json b/package-lock.json
+index 01070df..e4a3e3b 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "round-table",
+-  "version": "1.5.0-rc.2",
++  "version": "1.5.0-rc.3",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "round-table",
+-      "version": "1.5.0-rc.2",
++      "version": "1.5.0-rc.3",
+       "dependencies": {
+         "katex": "0.18.9",
+         "lucide-react": "^1.48.0",
+diff --git a/package.json b/package.json
+index a1cb197..3a234dc 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "round-table",
+-  "version": "1.5.0-rc.2",
++  "version": "1.5.0-rc.3",
+   "private": true,
+   "description": "A multi-model AI council — convene OpenAI, Claude and Grok in one shared room.",
+   "engines": {
+diff --git a/scripts/demo-retry-check.mjs b/scripts/demo-retry-check.mjs
+new file mode 100644
+index 0000000..ac731a0
+--- /dev/null
++++ b/scripts/demo-retry-check.mjs
+@@ -0,0 +1,106 @@
++#!/usr/bin/env node
++/**
++ * Round Table 1.5.0-rc.3, simulated demo only: sets up the case behind the
++ * "Retry never turns a complete audit partial" fix, so you can see it.
++ *
++ * In the app itself this case doesn't come up from the buttons (Retry is
++ * offered only on a stopped or failed result, and real answers are far below
++ * one request's 200,000 characters). This script makes it in the demo:
++ *
++ *   1. asks a simulated question and runs "Red Team: audit the answers" (complete);
++ *   2. in the demo's own data (.demo-data), marks ChatGPT's audit result as
++ *      stopped, and makes Claude's original answer 199,000 characters long,
++ *      as if a Retry had replaced it with a much longer one;
++ *   3. prints the address to open.
++ *
++ * It talks only to the simulated demo (npm run demo, http://127.0.0.1:3100) of
++ * this folder: before it sends anything, it checks that the server says it is
++ * simulated and that its conversations are the ones in this folder's .demo-data.
++ * It writes only to that .demo-data. No model is called and nothing is billed.
++ *
++ *   npm run demo                       (in one window; leave it running)
++ *   node scripts/demo-retry-check.mjs  (in another window, in this folder)
++ */
++import fs from 'node:fs';
++import path from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { fileURLToPath } from 'node:url';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const args = process.argv.slice(2);
++const at = args.indexOf('--port');
++const port = at >= 0 ? Number(args[at + 1]) : 3100;
++if (!Number.isInteger(port) || port <= 0) {
++  process.stdout.write('Usage: node scripts/demo-retry-check.mjs [--port 3100]\n');
++  process.exit(1);
++}
++const base = `http://127.0.0.1:${port}`;
++const dbFile = path.join(ROOT, '.demo-data', 'round-table.db');
++const say = (s) => process.stdout.write(`${s}\n`);
++const stop = (s) => {
++  say(s);
++  process.exit(1);
++};
++
++async function api(pathname, body) {
++  const res = await fetch(`${base}${pathname}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
++  if (!res.ok) stop(`The demo refused ${pathname} (${res.status}): ${await res.text()}`);
++  return res;
++}
++
++async function turn(body) {
++  let id = body.conversationId ?? null;
++  for (const line of (await (await api('/api/turn', body)).text()).split('\n')) {
++    if (line.trim() && JSON.parse(line).type === 'conversation') id = JSON.parse(line).conversation.id;
++  }
++  return id;
++}
++
++async function main() {
++  if (!fs.existsSync(dbFile)) stop(`No demo data in this folder (${path.relative(ROOT, dbFile)}). Start the demo first: npm run demo`);
++  let settings;
++  try {
++    settings = await (await fetch(`${base}/api/settings`)).json();
++  } catch {
++    stop(`Nothing answers at ${base}. Start the demo first (npm run demo), and leave it running.`);
++  }
++  if (settings.mockMode !== true) stop(`${base} is not the simulated demo. This script only works with the demo (npm run demo). Nothing was sent or changed.`);
++  // Is it this folder's demo? Its conversations must be the ones in this folder's .demo-data.
++  const served = (await (await fetch(`${base}/api/conversations`)).json()).conversations.map((c) => c.id).sort();
++  const check = new DatabaseSync(dbFile, { readOnly: true });
++  const stored = check.prepare('SELECT id FROM conversations').all().map((r) => r.id).sort();
++  check.close();
++  if (!served.length || served.join() !== stored.join()) {
++    stop(`The demo at ${base} is not using this folder's demo data (.demo-data), or has no conversations yet. Start the demo from this folder (npm run demo), open it once, and try again. Nothing was sent or changed.`);
++  }
++
++  say('Asking a simulated question and running a complete Red Team audit (simulated; nothing is sent)…');
++  const t = await turn({ type: 'message', text: 'rc.3 Retry check: should we hedge a SOL position with BTC?' });
++  await turn({ type: 'action', conversationId: t, action: { kind: 'redteam', target: 'answers' } });
++
++  const db = new DatabaseSync(dbFile);
++  db.exec('PRAGMA busy_timeout = 3000');
++  try {
++    const rows = db.prepare('SELECT id, participant_id, mode, job FROM messages WHERE conversation_id = ?').all(t);
++    if (!rows.length) stop("The conversation just made is not in this folder's .demo-data. Its data was not changed.");
++    const audit = rows.find((r) => r.participant_id === 'openai' && r.job && JSON.parse(r.job).redteam?.target === 'answers');
++    const claude = rows.find((r) => r.participant_id === 'claude' && r.mode === 'independent');
++    if (!audit || !claude) stop('The demo did not make the expected answers (are ChatGPT and Claude switched on?). Apart from that simulated question, nothing was changed.');
++    const note = '(Simulated: made 199,000 characters long by scripts/demo-retry-check.mjs, standing in for an answer replaced by a much longer one.) ';
++    db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(`${note}${'x'.repeat(199_000 - note.length)}`, claude.id);
++    db.prepare("UPDATE messages SET status = 'cancelled', error = 'Stopped.' WHERE id = ?").run(audit.id);
++  } finally {
++    db.close();
++  }
++  say('');
++  say('Done. Open this, in Combine & challenge:');
++  say(`  ${base}/?t=${t}&tab=combine`);
++  say('');
++  say("ChatGPT's audit result shows Stopped. Instead of a Retry button it should say why it can't be retried as it was, and offer:");
++  say('  - Retry as a partial audit (1 request, cut to fit, labelled partial; replaces this result)');
++  say('  - Audit each answer separately instead (one request per answer, each complete; this result stays)');
++  say('Pressing nothing sends nothing. If you press the first, the result should be labelled "Partial Red Team audit"');
++  say('and say "Retried as a partial audit, as you chose."');
++}
++
++main();
+diff --git a/src/lib/connections/grok-build.ts b/src/lib/connections/grok-build.ts
+index 72d9876..40fa608 100644
+--- a/src/lib/connections/grok-build.ts
++++ b/src/lib/connections/grok-build.ts
+@@ -191,7 +191,7 @@ const CLIENT_INIT = {
+   protocolVersion: 1,
+   // No file system or terminal access is offered to the agent.
+   clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+-  clientInfo: { name: 'round-table', version: '1.5.0-rc.2' },
++  clientInfo: { name: 'round-table', version: '1.5.0-rc.3' },
+ };
+ 
+ /** Start Grok Build and sign in with the saved Grok login only (never an API key). */
+-- 
+2.43.0
+

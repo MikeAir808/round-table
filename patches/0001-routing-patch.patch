@@ -1,0 +1,716 @@
+From bf39e3287d07c935e9b59bafb11c330292f62f5c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 8 Oct 2026 15:44:33 -0700
+Subject: [PATCH] Routing patch: explain unticked @mentions; picked models
+ start their own independent round
+
+Fix 1 (client-side): an explicit pick of nobody is kept. With a typed
+@mention it is a conflict to resolve; without one, Send is blocked with a
+reason. It never falls back to everyone or re-ticks the mention silently.
+
+Fix 2 (planner + API): a message may carry newRound (two or more models
+picked for a new question). Those models answer independently as their own
+round, so Debate, Synthesize, Consensus, Final Verdict and Red Team (the
+idea) work on that question and its participants. A Chairman summary asked
+together with a new round is anchored on that question and reads only its
+answers (THIS_REQUEST, resolved to the saved id in runTurn). Typed
+@mentions without the flag are unchanged.
+
+See ROUTING-PATCH.md. Tests: tests/routing-patch.test.ts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ ROUTING-PATCH.md                     |  66 ++++++++
+ src/app/api/turn/route.ts            |   1 +
+ src/components/AppShell.tsx          |   4 +-
+ src/components/Composer.tsx          |   4 +-
+ src/hooks/useRoundTable.ts           |   3 +-
+ src/lib/orchestration/action-info.ts |   2 +-
+ src/lib/orchestration/execute.ts     |  24 +--
+ src/lib/orchestration/plan.ts        |  43 +++++-
+ src/lib/orchestration/recipients.ts  |  49 +++++-
+ src/lib/types.ts                     |   2 +
+ src/lib/validation.ts                |   1 +
+ tests/recipients-and-actions.test.ts |   2 +-
+ tests/routing-patch.test.ts          | 219 +++++++++++++++++++++++++++
+ 13 files changed, 394 insertions(+), 26 deletions(-)
+ create mode 100644 ROUTING-PATCH.md
+ create mode 100644 tests/routing-patch.test.ts
+
+diff --git a/ROUTING-PATCH.md b/ROUTING-PATCH.md
+new file mode 100644
+index 0000000..9eb33ae
+--- /dev/null
++++ b/ROUTING-PATCH.md
+@@ -0,0 +1,66 @@
++# Routing patch (1.5.0): two fixes found in the audit
++
++This patch is a separate commit on top of 1.4.4, made before the Concept B interface. The interface relies on it, but it is self-contained:
++- its own tests are in `tests/routing-patch.test.ts`;
++- the full 1.4.4 test suite still passes with it applied;
++- it is also shipped as `patches/0001-routing-patch.patch` for review.
++
++Nothing here changes sign-in, the database layout, billing safeguards, the paid-API key handling, or which provider serves a seat.
++
++## Fix 1: unticking a model that the message @mentions
++
++**Before.** Suppose the message says `@Claude is SQLite enough?` and you unticked Claude. The picker stored "nobody ticked" the same way as "no pick at all". With no pick, the typed @mention decided, so Claude stayed ticked and was still asked. No conflict appeared and there was no explanation.
++
++**Now.** Picking nobody is a real choice, distinct from not picking. `isNobody()` in `src/lib/orchestration/recipients.ts` detects it.
++
++| Situation | Result |
++|---|---|
++| Nobody ticked, the message @mentions Claude | A conflict: "Your message @mentions Claude, but no model is ticked." Nothing can be sent until you choose either *Use my @mention* (the @mention decides) or *Remove the @mention* (the text loses it, and you tick a model). |
++| Nobody ticked, no @mentions | Send is blocked: "No model is ticked. Tick at least one, or choose Everyone." It no longer falls back to everyone silently. |
++| No pick at all | Unchanged: the planner's default (everyone, or the author when replying). |
++
++**Scope.** This fix is client-side only: `recipients.ts` (the preview the Send button uses) and the Concept B picker. The server never sees a pick, only the final message text, so server routing is unchanged.
++
++## Fix 2: picked models get their own independent round
++
++**Before.** Picking Claude and Grok for a new question sent `@Claude @Grok …`. The planner treated it as a directed message: each model was told "the user is addressing you directly" and could see the conversation so far. It was never a round, so the discussion tools stayed tied to the last Everyone round:
++- **Debate** debated that older round's answers.
++- **Synthesize, Consensus and Final Verdict** mixed the older round with the new answers.
++- With no Everyone round at all, every tool stayed unavailable.
++
++**Now.** When the person picks two or more models for a new question, they answer as their own independent round, and the tools work on it.
++
++| Part | Change |
++|---|---|
++| Request | `POST /api/turn` accepts `newRound: true` for a message (validated as a boolean). Concept B's ask form sends it when two or more models are picked and the message is not a reply. The 1.4.x composer sends it too, so its preview and the server always agree. |
++| Planner (`plan.ts`) | `newRound` counts as "convened". With two or more models, no reply and no referenced answers, the models answer in `independent` mode with the "Independent answers" round label. One picked model stays a directed reply. Typed @mentions without the flag behave exactly as in 1.4.4. |
++| Prompts | These models get the existing independent-answer instruction ("answer it independently; other members are answering in parallel"). The directed instruction is no longer used for them. No prompt text was edited; only which existing instruction applies changes. |
++| Context | As for any independent answer: the separate "Original question to the council" section is left out, and the models cannot see each other's answers to this question. |
++| Discussion tools | The newest round, including a picked subset, becomes the anchor (`findAnchor`, unchanged). **Debate:** the round's participants and their answers. **Synthesize, Consensus, Final Verdict:** the round plus what follows it. **Red Team (the whole idea):** by default, now the round's participants rather than every switched-on model (`roundSeats`). |
++| Chairman summary asked with the question | Before, a Chairman added to a new round (picked models + Chairman, or `@Table @Chairman`) was given the *previous* round's discussion as well as the new answers. Now it is anchored on the new question itself and its material is only that round's answers. Because the question's id only exists once it is saved, the planner marks the anchor as `THIS_REQUEST` and `runTurn` replaces it with the saved id before the job runs or is stored (so Retry replays it exactly). A Chairman asked with a single model, or `@Chairman` on its own, still reads the discussion since the current round, as in 1.4. |
++| Missing answers | Already scoped to the models asked in the anchor round (`missingSeats`), so a model you didn't pick is never reported as "no usable answer". |
++| Wording | When no round exists: "Ask two or more models a question first — these tools work on a round of independent answers." |
++
++## Tests
++
++**`tests/routing-patch.test.ts`** (13 tests) covers:
++- **Fix 1:** the conflict, the blocked send, both resolutions, and the unchanged default.
++- **Fix 2 in the preview:** which picks start a new round.
++- **Fix 2 in the planner:** a subset answers independently; typed @mentions and single picks stay directed; a Chairman asked with a new round is anchored on it with no older material.
++- **Request schema:** accepts `newRound` as a boolean and rejects anything else.
++- **End to end through the real executor** (with a recording fake provider):
++  - after an Everyone round, a picked subset becomes the anchor;
++  - Debate, Synthesize and Red Team then use only its participants and answers;
++  - nobody is reported missing;
++  - the models received the independent-answer instruction;
++  - a subset-only conversation makes the tools available;
++  - a Chairman summary asked with the picked round is stored with the real question id and is sent only that round's answers (nothing from the earlier round or its follow-up);
++  - a Chairman asked with one model still reads the discussion since the current round;
++  - typed @mentions are unchanged.
++
++One existing assertion was updated, to expect the new "Ask two or more models…" wording. 1.4.4's `toggleChip` helper and its tests are unchanged; Concept B does not use it.
++
++## Not changed
++
++- Replies, handoffs ("@ChatGPT ask Claude …"), critiques, Red Team on one answer, Chairman review and Retry are planned as before.
++- When a round is the anchor, the tools still include everything after it in the conversation (follow-ups, critiques, earlier tool results), up to the most recent 40 usable messages. This is described on each tool in Concept B.
+diff --git a/src/app/api/turn/route.ts b/src/app/api/turn/route.ts
+index 7797c1a..bc50696 100644
+--- a/src/app/api/turn/route.ts
++++ b/src/app/api/turn/route.ts
+@@ -46,6 +46,7 @@ export async function POST(req: Request) {
+         referencedMessageIds: body.referencedMessageIds,
+         messages: history,
+         settings,
++        newRound: body.newRound ?? false,
+       });
+     } else if (body.type === 'action') {
+       plan = planAction(body.action, history, settings);
+diff --git a/src/components/AppShell.tsx b/src/components/AppShell.tsx
+index 4776b0b..991eea0 100644
+--- a/src/components/AppShell.tsx
++++ b/src/components/AppShell.tsx
+@@ -163,10 +163,10 @@ export function AppShell() {
+       onClearReply={() => setReplyTo(null)}
+       onStop={rt.stop}
+       onOpenSettings={openSettings}
+-      onSend={(text, parentMessageId) => {
++      onSend={(text, parentMessageId, newRound) => {
+         stickToBottom.current = true;
+         setReplyTo(null);
+-        rt.send(text, { parentMessageId });
++        rt.send(text, { parentMessageId, newRound });
+       }}
+     />
+   );
+diff --git a/src/components/Composer.tsx b/src/components/Composer.tsx
+index 012cab4..7a8e450 100644
+--- a/src/components/Composer.tsx
++++ b/src/components/Composer.tsx
+@@ -72,7 +72,7 @@ export function Composer({
+   reply: Message | null;
+   prefill: { text: string; nonce: number } | null;
+   onClearReply: () => void;
+-  onSend: (text: string, parentMessageId: string | null) => void;
++  onSend: (text: string, parentMessageId: string | null, newRound: boolean) => void;
+   onStop: () => void;
+   /** Opens Council settings → Your subscriptions. */
+   /** Open Council settings; focus returns to `returnTo` (if still usable) when it closes. */
+@@ -140,7 +140,7 @@ export function Composer({
+   const canSend = !busy && !preview.draft && !!preview.plan && !preview.conflict;
+   const submit = () => {
+     if (!canSend) return;
+-    onSend(preview.effectiveText.trim(), reply?.id ?? null);
++    onSend(preview.effectiveText.trim(), reply?.id ?? null, !!preview.newRound);
+     setText('');
+     setMenu(null);
+   };
+diff --git a/src/hooks/useRoundTable.ts b/src/hooks/useRoundTable.ts
+index b2d2cf3..ca9bfae 100644
+--- a/src/hooks/useRoundTable.ts
++++ b/src/hooks/useRoundTable.ts
+@@ -248,13 +248,14 @@ export function useRoundTable() {
+ 
+   // ---- commands ----------------------------------------------------------------
+   const send = useCallback(
+-    (text: string, opts: { parentMessageId?: string | null; referencedMessageIds?: string[] } = {}) =>
++    (text: string, opts: { parentMessageId?: string | null; referencedMessageIds?: string[]; newRound?: boolean } = {}) =>
+       runTurn({
+         type: 'message',
+         conversationId: activeIdRef.current ?? undefined,
+         text,
+         parentMessageId: opts.parentMessageId ?? null,
+         referencedMessageIds: opts.referencedMessageIds,
++        ...(opts.newRound ? { newRound: true } : {}),
+       }),
+     [runTurn],
+   );
+diff --git a/src/lib/orchestration/action-info.ts b/src/lib/orchestration/action-info.ts
+index a88a6d7..705e9a7 100644
+--- a/src/lib/orchestration/action-info.ts
++++ b/src/lib/orchestration/action-info.ts
+@@ -78,7 +78,7 @@ export function describePlan(action: CouncilAction, messages: Message[], setting
+ }
+ 
+ export const BUSY_REASON = 'Wait until the current answers finish (or press Stop).';
+-const FIRST_ROUND_REASON = 'Ask everyone a question first — council actions work on a round of independent answers.';
++const FIRST_ROUND_REASON = 'Ask two or more models a question first — these tools work on a round of independent answers.';
+ 
+ /** The whole-discussion actions, in the order they appear above the composer. */
+ export function describeCouncilActions(messages: Message[], settings: CouncilSettings, busy: boolean): ActionDescription[] {
+diff --git a/src/lib/orchestration/execute.ts b/src/lib/orchestration/execute.ts
+index 6bb33f4..44d3ffb 100644
+--- a/src/lib/orchestration/execute.ts
++++ b/src/lib/orchestration/execute.ts
+@@ -22,6 +22,7 @@ import { billingOf, type ProviderResolver } from '../providers/registry';
+ import type { CouncilSettings, JobSpec, Message, ParticipantConfig, TurnEvent, TurnPlan } from '../types';
+ import { estimateCostUsd } from '../usage';
+ import { buildContext } from './context';
++import { THIS_REQUEST } from './plan';
+ import { DEFAULT_TITLE, titleFromText } from './titles';
+ 
+ export interface ExecuteDeps {
+@@ -98,16 +99,19 @@ export async function runTurn(deps: ExecuteDeps, conversationId: string, plan: T
+     if (deps.signal?.aborted) break;
+     if (!getConversation(db, conversationId)) break; // deleted mid-turn: start nothing new
+ 
+-    const jobs = stage.map((job) =>
+-      job.includePreviousStage
+-        ? {
+-            ...job,
+-            referencedMessageIds: Array.from(new Set([...job.referencedMessageIds, ...previousStage])),
+-            // Tell a follow-on Chairman which members did not produce an answer.
+-            missingParticipantIds: Array.from(new Set([...(job.missingParticipantIds ?? []), ...previousFailed])),
+-          }
+-        : job,
+-    );
++    const jobs = stage
++      // "This request" (a Chairman summarizing the round asked in this turn) becomes the saved message's id.
++      .map((job) => (job.anchorMessageId === THIS_REQUEST ? { ...job, anchorMessageId: userMessage.id } : job))
++      .map((job) =>
++        job.includePreviousStage
++          ? {
++              ...job,
++              referencedMessageIds: Array.from(new Set([...job.referencedMessageIds, ...previousStage])),
++              // Tell a follow-on Chairman which members did not produce an answer.
++              missingParticipantIds: Array.from(new Set([...(job.missingParticipantIds ?? []), ...previousFailed])),
++            }
++          : job,
++      );
+     const placeholders = jobs.map((job) => createPlaceholder(deps, conversationId, job, userMessage, roundId));
+     for (const p of placeholders) emit({ type: 'message', message: p });
+ 
+diff --git a/src/lib/orchestration/plan.ts b/src/lib/orchestration/plan.ts
+index 543747b..33f8314 100644
+--- a/src/lib/orchestration/plan.ts
++++ b/src/lib/orchestration/plan.ts
+@@ -31,6 +31,13 @@ const HANDOFF_LEAD = /^[\s,:]+(?:(?:please|can\s+you|could\s+you)\s+)?ask\s+@?/i
+ /** Maximum messages handed to the Chairman as explicit material. */
+ export const MAX_CHAIRMAN_MATERIAL = 40;
+ 
++/**
++ * A job's anchor that stands for the message being sent in this turn, whose id
++ * is only known once it is saved. runTurn replaces it before the job runs or is
++ * stored, so a stored job (and Retry) always carries the real id.
++ */
++export const THIS_REQUEST = '$this-request';
++
+ // ---------------------------------------------------------------------------
+ // Anchors: "the current discussion"
+ // ---------------------------------------------------------------------------
+@@ -85,6 +92,13 @@ export interface MessageTurnInput {
+   referencedMessageIds?: string[];
+   messages: Message[];
+   settings: CouncilSettings;
++  /**
++   * The person picked these models for a new question (in the picker, not by
++   * typing @mentions). Two or more picked models then answer independently, as
++   * their own round, and the discussion tools work on that round. Ignored for
++   * replies, handoffs and messages that reference earlier answers.
++   */
++  newRound?: boolean;
+ }
+ 
+ export function planMessageTurn(input: MessageTurnInput): TurnPlan {
+@@ -112,7 +126,7 @@ export function planMessageTurn(input: MessageTurnInput): TurnPlan {
+   const instruction = parsed.cleanText || text;
+   const anchor = findAnchor(messages);
+   const allTargets = [...routing.members, ...(routing.chairmanId ? [routing.chairmanId] : [])];
+-  const convened = routing.defaulted === 'table' || parsed.table;
++  const convened = routing.defaulted === 'table' || parsed.table || !!input.newRound;
+ 
+   const refs = resolveReferences({
+     text,
+@@ -183,8 +197,9 @@ export function planMessageTurn(input: MessageTurnInput): TurnPlan {
+     mode = 'critique';
+     roundLabel = 'Critique';
+   } else if (convened && routing.members.length > 1 && refs.ids.length === 0 && !parent) {
+-    // Convened question (no mention, or @Table): each seat answers without seeing the others.
+-    // Only these rounds become the anchor for Debate / Synthesize.
++    // Convened question (no mention, @Table, or two or more models picked for a new question):
++    // each seat answers without seeing the others. Only these rounds become the anchor for
++    // Debate / Synthesize / Consensus / Red Team (the idea) / Final Verdict.
+     mode = 'independent';
+     roundLabel = 'Independent answers';
+   } else {
+@@ -210,7 +225,12 @@ export function planMessageTurn(input: MessageTurnInput): TurnPlan {
+     );
+   }
+   if (routing.chairmanId) {
+-    const material = Array.from(new Set([...discussionAfter(messages, anchor).map((m) => m.id), ...refs.ids]));
++    // A Chairman summary asked together with a new round summarizes that round: its
++    // material is the members' new answers (added after they finish), not an older
++    // round's discussion. Otherwise (a reply, one model, @Chairman alone) it reads the
++    // discussion since the current round, as before.
++    const ownRound = mode === 'independent' && routing.members.length > 0;
++    const material = ownRound ? [...refs.ids] : Array.from(new Set([...discussionAfter(messages, anchor).map((m) => m.id), ...refs.ids]));
+     stages.push([
+       baseJob({
+         participantId: routing.chairmanId,
+@@ -220,7 +240,7 @@ export function planMessageTurn(input: MessageTurnInput): TurnPlan {
+         instruction,
+         referencedMessageIds: material,
+         parentMessageId: parent?.id ?? null,
+-        anchorMessageId: anchor?.id ?? null,
++        anchorMessageId: ownRound ? THIS_REQUEST : (anchor?.id ?? null),
+         roundLabel: 'Chairman',
+         includePreviousStage: routing.members.length > 0,
+       }),
+@@ -372,6 +392,10 @@ export function planAction(action: CouncilAction, messages: Message[], settings:
+       const enabled = enabledParticipants(settings).map((p) => p.id);
+       let seats = (action.participantIds ?? []).filter((id) => enabled.includes(id));
+       if (action.participantIds?.length && seats.length === 0) throw new PlanError('The chosen members are disabled.');
++      if (seats.length === 0 && action.target === 'idea' && anchor) {
++        // The whole idea is challenged by the models that took part in the current round.
++        seats = roundSeats(messages, anchor).filter((id) => enabled.includes(id));
++      }
+       if (seats.length === 0) {
+         seats = enabled.filter((id) => id !== targetMsg?.participantId);
+         if (seats.length === 0) seats = enabled;
+@@ -477,6 +501,15 @@ export function planAction(action: CouncilAction, messages: Message[], settings:
+   }
+ }
+ 
++/** The seats that were asked in a round (its independent answers), in council order of appearance. */
++export function roundSeats(messages: Message[], anchor: Message): string[] {
++  return [
++    ...new Set(
++      messages.filter((m) => m.requestMessageId === anchor.id && m.authorType === 'model' && m.role === 'member').map((m) => m.participantId!),
++    ),
++  ];
++}
++
+ /**
+  * Enabled seats that were asked in the anchor round but have no usable answer
+  * anywhere in the discussion (e.g. their request failed and was not retried).
+diff --git a/src/lib/orchestration/recipients.ts b/src/lib/orchestration/recipients.ts
+index b3522fc..389c9a3 100644
+--- a/src/lib/orchestration/recipients.ts
++++ b/src/lib/orchestration/recipients.ts
+@@ -4,8 +4,11 @@
+  * exactly the same rules — and every preview comes from the real planner.
+  *
+  * Rules:
+- *   - Nothing picked and no @mentions → the planner's default (everyone, or
++ *   - No pick (null) and no @mentions → the planner's default (everyone, or
+  *     the author when replying).
++ *   - An explicit pick of nobody (every model unticked) is kept as it is:
++ *     with no @mentions nothing can be sent until a model is ticked; with
++ *     @mentions it is a conflict, explained, never silently re-ticked.
+  *   - A pick and no @mentions → the pick is written as @mentions in front of
+  *     the message ("@Claude …") and planned like typed text, so the preview,
+  *     the Send label and what the server does can never disagree.
+@@ -34,6 +37,14 @@ export function isEmptySelection(s: RecipientSelection | null): boolean {
+   return !s || (!s.everyone && s.members.length === 0 && !s.chairman);
+ }
+ 
++/** A pick of nobody: every model unticked on purpose (different from no pick at all, which is `null`). */
++export function isNobody(s: RecipientSelection | null): boolean {
++  return !!s && isEmptySelection(s);
++}
++
++/** Shown when nobody is ticked and nothing is typed: nothing can be sent. */
++export const NOBODY_PICKED = 'No model is ticked. Tick at least one, or choose Everyone.';
++
+ /** A handle the mention parser maps back to exactly this seat ("@Claude"). */
+ export function mentionTokenFor(id: string, settings: CouncilSettings): string {
+   const p = getParticipant(settings, id);
+@@ -108,6 +119,13 @@ export interface RecipientPreview {
+   everyone: boolean;
+   /** Replying with nothing picked: the planner asks the author of the reply. */
+   replyDefault: boolean;
++  /** Every model was unticked on purpose. */
++  nobody?: boolean;
++  /**
++   * A new question to two or more models picked in the picker: it starts its
++   * own independent round (sent to the server as `newRound`).
++   */
++  newRound?: boolean;
+ }
+ 
+ const DRAFT_TEXT = 'Your question';
+@@ -120,6 +138,7 @@ export function previewRecipients(input: {
+   settings: CouncilSettings;
+ }): RecipientPreview {
+   const { settings, messages } = input;
++  const nobody = isNobody(input.selection);
+   const selection = isEmptySelection(input.selection) ? null : input.selection;
+   const draft = !input.text.trim();
+   const body = draft ? DRAFT_TEXT : input.text;
+@@ -130,7 +149,26 @@ export function previewRecipients(input: {
+   let conflict: RecipientPreview['conflict'] = null;
+   if (typed) {
+     source = 'mentions';
+-    if (selection && !sameRecipients(typed, selection)) conflict = { typed, picked: selection };
++    // Unticking a model the message @mentions is a conflict to resolve, not a no-op.
++    if (nobody) conflict = { typed, picked: { everyone: false, members: [], chairman: false } };
++    else if (selection && !sameRecipients(typed, selection)) conflict = { typed, picked: selection };
++  } else if (nobody) {
++    source = 'picker';
++    const recipients: RecipientPreview['recipients'] = [];
++    return {
++      source,
++      effectiveText: '',
++      conflict: null,
++      plan: null,
++      error: NOBODY_PICKED,
++      draft,
++      recipients,
++      requests: 0,
++      everyone: false,
++      replyDefault: false,
++      nobody: true,
++      newRound: false,
++    };
+   } else if (selection) {
+     source = 'picker';
+     // Everyone (no Chairman, not replying) is already the planner's default: nothing to add.
+@@ -140,8 +178,10 @@ export function previewRecipients(input: {
+ 
+   let plan: TurnPlan | null = null;
+   let error: string | null = null;
++  // Picked models (two or more, a new question) start their own round, exactly as the server will plan it.
++  const pickedRound = source === 'picker' && !selection?.everyone && !input.parentMessageId && (selection?.members.length ?? 0) > 1;
+   try {
+-    plan = planMessageTurn({ text: effectiveText, parentMessageId: input.parentMessageId ?? null, messages, settings });
++    plan = planMessageTurn({ text: effectiveText, parentMessageId: input.parentMessageId ?? null, messages, settings, newRound: pickedRound });
+   } catch (e) {
+     error = e instanceof PlanError ? e.message : 'This message cannot be routed.';
+   }
+@@ -150,6 +190,7 @@ export function previewRecipients(input: {
+   const everyone =
+     source === 'picker' ? !!selection?.everyone : source === 'mentions' ? !!typed?.everyone : !input.parentMessageId;
+   return {
++    newRound: pickedRound,
+     source,
+     effectiveText: draft ? '' : effectiveText,
+     conflict,
+@@ -266,5 +307,5 @@ export function toggleChip(selection: RecipientSelection | null, chip: Pick<Reci
+ export function describeSelection(sel: RecipientSelection, settings: CouncilSettings): string {
+   const names = sel.everyone ? ['everyone'] : sel.members.map((id) => getParticipant(settings, id)?.displayName ?? id);
+   if (sel.chairman) names.push('the Chairman');
+-  return names.length ? names.join(', ').replace(/, ([^,]*)$/, ' and $1') : 'nobody';
++  return names.length ? names.join(', ').replace(/, ([^,]*)$/, ' and $1') : 'no model';
+ }
+diff --git a/src/lib/types.ts b/src/lib/types.ts
+index 444377e..1e8e960 100644
+--- a/src/lib/types.ts
++++ b/src/lib/types.ts
+@@ -340,6 +340,8 @@ export type TurnRequest =
+       text: string;
+       parentMessageId?: string | null;
+       referencedMessageIds?: string[];
++      /** Two or more models picked for a new question: they answer as their own independent round. */
++      newRound?: boolean;
+     }
+   | { type: 'action'; conversationId: string; action: CouncilAction }
+   | { type: 'retry'; conversationId: string; messageId: string };
+diff --git a/src/lib/validation.ts b/src/lib/validation.ts
+index 9a95503..a811406 100644
+--- a/src/lib/validation.ts
++++ b/src/lib/validation.ts
+@@ -29,6 +29,7 @@ export const turnRequestSchema = z.discriminatedUnion('type', [
+     text,
+     parentMessageId: id.nullable().optional(),
+     referencedMessageIds: z.array(id).max(20).optional(),
++    newRound: z.boolean().optional(),
+   }),
+   z.object({ type: z.literal('action'), conversationId: id, action }),
+   z.object({ type: z.literal('retry'), conversationId: id, messageId: id }),
+diff --git a/tests/recipients-and-actions.test.ts b/tests/recipients-and-actions.test.ts
+index 66c9ec1..22da984 100644
+--- a/tests/recipients-and-actions.test.ts
++++ b/tests/recipients-and-actions.test.ts
+@@ -253,7 +253,7 @@ describe('council action descriptions (from planAction)', () => {
+     const userOnly = [userMsg('@Claude hello', { mentions: ['claude'] })];
+     for (const d of describeCouncilActions(userOnly, s, false)) {
+       expect(d.available).toBe(false);
+-      expect(d.reason).toMatch(/Ask everyone a question first/);
++      expect(d.reason).toMatch(/Ask two or more models a question first/);
+     }
+   });
+ 
+diff --git a/tests/routing-patch.test.ts b/tests/routing-patch.test.ts
+new file mode 100644
+index 0000000..8b5a476
+--- /dev/null
++++ b/tests/routing-patch.test.ts
+@@ -0,0 +1,219 @@
++/**
++ * The 1.5 routing patch (see ROUTING-PATCH.md):
++ *
++ *  1. Unticking a model that the message @mentions is a conflict that is
++ *     explained, never silently re-ticked; unticking every model blocks Send.
++ *  2. Two or more models picked for a new question answer as their own
++ *     independent round, and the discussion tools work on that question and
++ *     its participants, not on an older Everyone round. A Chairman summary
++ *     asked together with a new round summarizes that round only.
++ *
++ * Checked against the real planner, the real executor (with a recording fake
++ * provider) and the request schema. No model is called.
++ */
++import { describe, expect, it } from 'vitest';
++import { openDatabase, type DB } from '../src/lib/db';
++import { createConversation, getMessages } from '../src/lib/db/repo';
++import { describeCouncilActions } from '../src/lib/orchestration/action-info';
++import { runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
++import { discussionAfter, findAnchor, missingSeats, planAction, planMessageTurn, roundSeats, THIS_REQUEST } from '../src/lib/orchestration/plan';
++import {
++  NOBODY_PICKED,
++  describeSelection,
++  previewRecipients,
++  stripAddressing,
++  type RecipientSelection,
++} from '../src/lib/orchestration/recipients';
++import type { AIProvider } from '../src/lib/providers/types';
++import type { ProviderId } from '../src/lib/types';
++import { turnRequestSchema } from '../src/lib/validation';
++import { FakeProvider, settings, type RecordedCall } from './helpers';
++
++const s = settings({ chairmanId: 'openai' });
++const NOBODY: RecipientSelection = { everyone: false, members: [], chairman: false };
++const pick = (...members: string[]): RecipientSelection => ({ everyone: false, members, chairman: false });
++const preview = (text: string, selection: RecipientSelection | null, parentMessageId: string | null = null) =>
++  previewRecipients({ text, selection, parentMessageId, messages: [], settings: s });
++
++describe('fix 1: unticking a model named in a typed @mention', () => {
++  it('is a conflict that names both sides, and nothing can be sent until it is resolved', () => {
++    const p = preview('@Claude is SQLite enough?', NOBODY);
++    expect(p.conflict).not.toBeNull();
++    expect(describeSelection(p.conflict!.typed, s)).toBe('Claude');
++    expect(describeSelection(p.conflict!.picked, s)).toBe('no model');
++  });
++
++  it('with nothing typed, unticking everyone blocks sending with a reason (it no longer falls back to everyone)', () => {
++    const p = preview('Is SQLite enough?', NOBODY);
++    expect(p.plan).toBeNull();
++    expect(p.error).toBe(NOBODY_PICKED);
++    expect(p.requests).toBe(0);
++    expect(p.nobody).toBe(true);
++  });
++
++  it('either resolution works: use the @mention, or remove it and tick a model', () => {
++    // "Use my @mention": the pick is cleared, the @mention decides.
++    const useMention = preview('@Claude is SQLite enough?', null);
++    expect(useMention.conflict).toBeNull();
++    expect(useMention.recipients.map((r) => r.id)).toEqual(['claude']);
++    // "Remove the @mention": the text loses it and the empty pick then blocks until a model is ticked.
++    const stripped = stripAddressing('@Claude is SQLite enough?', s);
++    expect(stripped).toBe('is SQLite enough?');
++    expect(preview(stripped, NOBODY).error).toBe(NOBODY_PICKED);
++    expect(preview(stripped, pick('grok')).recipients.map((r) => r.id)).toEqual(['grok']);
++  });
++
++  it('no pick at all keeps the 1.4 behaviour (the planner default)', () => {
++    expect(preview('Is SQLite enough?', null).recipients.map((r) => r.id)).toEqual(['openai', 'claude', 'grok']);
++  });
++});
++
++describe('fix 2: two or more picked models start their own independent round', () => {
++  it('the preview marks a picked subset as a new round (and nothing else)', () => {
++    expect(preview('Q?', pick('claude', 'grok')).newRound).toBe(true);
++    expect(preview('Q?', pick('claude')).newRound).toBe(false);
++    expect(preview('Q?', { everyone: true, members: [], chairman: false }).newRound).toBe(false);
++    expect(preview('@Claude @Grok Q?', null).newRound).toBe(false); // typed @mentions keep 1.4 behaviour
++    expect(preview('Q?', null).newRound).toBe(false);
++  });
++
++  it('the planner answers a picked subset independently; typed @mentions and single picks stay directed', () => {
++    const plan = (text: string, newRound: boolean, parentMessageId: string | null = null) =>
++      planMessageTurn({ text, newRound, parentMessageId, messages: [], settings: s });
++    const subset = plan('@Claude @Grok Should we use SQLite?', true);
++    expect(subset.stages[0].map((j) => [j.participantId, j.mode])).toEqual([
++      ['claude', 'independent'],
++      ['grok', 'independent'],
++    ]);
++    expect(subset.roundLabel).toBe('Independent answers');
++    expect(subset.userMessage.mentions).toEqual(['claude', 'grok']);
++    expect(plan('@Claude @Grok Should we use SQLite?', false).stages[0].map((j) => j.mode)).toEqual(['directed', 'directed']);
++    expect(plan('@Claude Should we use SQLite?', true).stages[0].map((j) => j.mode)).toEqual(['directed']);
++  });
++
++  it('a Chairman summary asked with a new round is anchored on that question, with no older material', () => {
++    const plan = (text: string, newRound: boolean) => planMessageTurn({ text, newRound, messages: [], settings: s });
++    for (const p of [plan('@Claude @Grok @Chairman Should we use SQLite?', true), plan('@Table @Chairman Should we use SQLite?', false)]) {
++      const chair = p.stages[1][0];
++      expect(chair.role).toBe('chairman');
++      expect(chair.anchorMessageId).toBe(THIS_REQUEST);
++      expect(chair.referencedMessageIds).toEqual([]);
++      expect(chair.includePreviousStage).toBe(true);
++    }
++  });
++
++  it('the request schema accepts the flag and nothing else in its place', () => {
++    expect(turnRequestSchema.safeParse({ type: 'message', text: 'Q', newRound: true }).success).toBe(true);
++    expect(turnRequestSchema.safeParse({ type: 'message', text: 'Q' }).success).toBe(true);
++    expect(turnRequestSchema.safeParse({ type: 'message', text: 'Q', newRound: 'yes' }).success).toBe(false);
++  });
++});
++
++/** A real executor run with a recording fake provider per seat (no model is called). */
++function table() {
++  const db: DB = openDatabase(':memory:');
++  const convo = createConversation(db);
++  const calls: RecordedCall[] = [];
++  const providers = new Map<string, AIProvider>();
++  const deps: ExecuteDeps = {
++    db,
++    settings: s,
++    emit: () => undefined,
++    persistIntervalMs: 0,
++    resolveProvider: (p) => {
++      if (!providers.has(p.id)) providers.set(p.id, new FakeProvider(p.providerId as ProviderId, p.id, calls, {}));
++      return providers.get(p.id)!;
++    },
++  };
++  const messages = () => getMessages(db, convo.id);
++  return {
++    calls,
++    messages,
++    ask: (text: string, newRound = false, parentMessageId: string | null = null) =>
++      runTurn(deps, convo.id, planMessageTurn({ text, newRound, parentMessageId, messages: messages(), settings: s })),
++  };
++}
++
++describe('fix 2 end to end: the discussion tools follow the newest round and its participants', () => {
++  it('after an Everyone round, a picked Claude + Grok question becomes the round the tools use', async () => {
++    const t = table();
++    await t.ask('Q1: SQLite or Postgres for 20 staff?'); // everyone
++    await t.ask('@Claude @Grok Q2: what would make us switch later?', true);
++    const all = t.messages();
++    const q2 = all.find((m) => m.authorType === 'user' && m.content.includes('Q2'))!;
++
++    expect(findAnchor(all)?.id).toBe(q2.id);
++    expect(roundSeats(all, q2)).toEqual(['claude', 'grok']);
++
++    // Debate: only Claude and Grok, each with their Q2 answer.
++    const debate = planAction({ kind: 'debate' }, all, s);
++    expect(debate.stages[0].map((j) => j.participantId)).toEqual(['claude', 'grok']);
++    for (const j of debate.stages[0]) {
++      const own = all.find((m) => m.id === j.debate!.ownMessageId)!;
++      expect(own.requestMessageId).toBe(q2.id);
++    }
++    // Synthesize: material is Q2's answers only; ChatGPT (not asked) is not reported missing.
++    const synth = planAction({ kind: 'synthesize' }, all, s);
++    const material = synth.stages[0][0].referencedMessageIds.map((id) => all.find((m) => m.id === id)!);
++    expect(material.every((m) => m.requestMessageId === q2.id)).toBe(true);
++    expect(synth.notices).toEqual([]);
++    expect(missingSeats(all, q2, s)).toEqual([]);
++    expect(discussionAfter(all, q2).map((m) => m.participantId)).toEqual(['claude', 'grok']);
++    // Red Team (the whole idea): the round's participants.
++    expect(planAction({ kind: 'redteam', target: 'idea' }, all, s).stages[0].map((j) => j.participantId)).toEqual(['claude', 'grok']);
++
++    // The models were told to answer independently, and could not see each other's Q2 answers.
++    const q2Calls = t.calls.filter((c) => c.request.messages.some((m) => m.content.includes('Q2')));
++    expect(q2Calls.map((c) => c.seat).sort()).toEqual(['claude', 'grok']);
++    for (const c of q2Calls) expect(c.request.messages.map((m) => m.content).join('\n')).toMatch(/Answer it independently/);
++  });
++
++  it('with no Everyone round at all, a picked subset makes the tools available', async () => {
++    const t = table();
++    await t.ask('@Claude @Grok Should we use SQLite?', true);
++    const tools = describeCouncilActions(t.messages(), s, false);
++    expect(tools.find((x) => x.key === 'synthesize')!.available).toBe(true);
++    expect(tools.find((x) => x.key === 'debate')!.recipients.map((r) => r.id)).toEqual(['claude', 'grok']);
++  });
++
++  it("a Chairman summary asked with the picked round reads only that round's answers", async () => {
++    const t = table();
++    await t.ask('Q1: SQLite or Postgres for 20 staff?');
++    const q1Answer = t.messages().find((m) => m.participantId === 'claude' && m.authorType === 'model')!;
++    await t.ask('Q1 follow-up: what about backups?', false, q1Answer.id);
++    await t.ask('@Claude @Grok @Chairman Q2: what would make us switch later?', true);
++    const all = t.messages();
++    const q2 = all.find((m) => m.authorType === 'user' && m.content.includes('Q2'))!;
++    const chair = all.find((m) => m.requestMessageId === q2.id && m.role === 'chairman')!;
++    const q2Answers = all.filter((m) => m.requestMessageId === q2.id && m.role === 'member').map((m) => m.id);
++
++    // Stored with the real question id (so Retry replays the same request), material = Q2's answers.
++    expect(chair.job!.anchorMessageId).toBe(q2.id);
++    expect([...chair.referencedMessageIds].sort()).toEqual([...q2Answers].sort());
++    // What the Chairman was sent: Q2 and its answers; nothing from Q1 or its follow-up.
++    expect(chair.contextMessageIds.filter((id) => id !== q2.id).sort()).toEqual([...q2Answers].sort());
++    const sent = t.calls.filter((c) => c.seat === 'openai' && c.request.messages.some((m) => m.content.includes('Q2'))).at(-1)!;
++    const text = sent.request.messages.map((m) => m.content).join('\n');
++    expect(text).not.toMatch(/Q1/);
++  });
++
++  it('a Chairman asked with one model (not a round) still reads the discussion since the current round, as in 1.4', () => {
++    const t = table();
++    return t.ask('Q1: SQLite or Postgres?').then(() => {
++      const all = t.messages();
++      const p = planMessageTurn({ text: '@Claude @Chairman and backups?', messages: all, settings: s });
++      const chair = p.stages[1][0];
++      expect(chair.anchorMessageId).toBe(findAnchor(all)!.id);
++      expect(chair.referencedMessageIds).toEqual(discussionAfter(all, findAnchor(all)).map((m) => m.id));
++    });
++  });
++
++  it('typed @mentions without the flag behave exactly as in 1.4 (directed; the older round stays the anchor)', async () => {
++    const t = table();
++    await t.ask('Q1: SQLite or Postgres?');
++    await t.ask('@Claude @Grok compare your earlier answers');
++    const all = t.messages();
++    expect(findAnchor(all)?.content).toBe('Q1: SQLite or Postgres?');
++    expect(all.filter((m) => m.authorType === 'model' && m.seq > findAnchor(all)!.seq + 3).map((m) => m.mode)).toEqual(['directed', 'directed']);
++  });
++});
+-- 
+2.43.0
+

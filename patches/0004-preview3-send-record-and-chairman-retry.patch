@@ -1,0 +1,1069 @@
+From 5eb73693fee466aa9871a4ac2759ebd06a7de27b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 9 Oct 2026 12:45:06 -0700
+Subject: [PATCH] Preview.3: record what was sent; Chairman Retry keeps its
+ original material
+
+1. Details is historically accurate. Retry replaces a message's text under
+   the same id, so matching ids is not evidence. Each answer now stores a
+   small send-time record (messages.context_report, migration 3, nullable
+   and additive): for every earlier message sent with it, the characters
+   sent, its length then and a fingerprint of its text then, plus the
+   Chairman's left-out messages and the answer's own fingerprint. Retry
+   clears it and the new send writes a new one. Details reads only this
+   record: a message replaced since is reported as replaced (its new text
+   is not shown as sent); an answer without a usable record says "Not
+   recorded". The preview.2 recompute (client/sent.ts) is removed.
+
+2. Chairman Retry budgeting. The Chairman's pool is filtered to messages
+   the original request could see (before it, or its explicit material,
+   which includes a previous stage's answers) before the character budget
+   is allocated, so a later, larger round can no longer push the original
+   answers out on Retry. First sends are unchanged.
+
+3. The prompt heading "Referenced messages (included in full)" is now the
+   neutral "Referenced messages".
+
+Context limits, billing safeguards and routing are unchanged.
+Tests: send-record.test.ts (the 33,599 -> 21 character Retry case, the
+3x50,000 + 3x90,000 Chairman Retry case, old/malformed records, the
+migration, the heading), b-details.e2e.mjs (replaced, not recorded,
+fresh), updated honesty and keyboard tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ package.json                     |   2 +-
+ src/components/b/Answer.tsx      |  69 +++++-----
+ src/lib/client/sent.ts           |  52 --------
+ src/lib/client/sentRecord.ts     |  43 +++++++
+ src/lib/db/migrations.ts         |   7 +
+ src/lib/db/repo.ts               |  38 +++++-
+ src/lib/fingerprint.ts           |  14 ++
+ src/lib/orchestration/context.ts |  19 ++-
+ src/lib/orchestration/execute.ts |  36 +++++-
+ src/lib/types.ts                 |  31 +++++
+ tests/context-honesty.test.ts    |  33 +++--
+ tests/e2e/b-details.e2e.mjs      |  92 ++++++++++++++
+ tests/e2e/b-keyboard.e2e.mjs     |   4 +-
+ tests/e2e/harness.mjs            |   8 +-
+ tests/helpers.ts                 |   1 +
+ tests/send-record.test.ts        | 211 +++++++++++++++++++++++++++++++
+ 16 files changed, 543 insertions(+), 117 deletions(-)
+ delete mode 100644 src/lib/client/sent.ts
+ create mode 100644 src/lib/client/sentRecord.ts
+ create mode 100644 src/lib/fingerprint.ts
+ create mode 100644 tests/e2e/b-details.e2e.mjs
+ create mode 100644 tests/send-record.test.ts
+
+diff --git a/package.json b/package.json
+index e1c95d7..4d98ba3 100644
+--- a/package.json
++++ b/package.json
+@@ -17,7 +17,7 @@
+     "typecheck": "tsc --noEmit",
+     "test": "vitest run",
+     "test:watch": "vitest",
+-    "test:e2e": "node --test --test-concurrency=1 tests/e2e/b-navigation.e2e.mjs tests/e2e/b-selection-routing.e2e.mjs tests/e2e/b-billing-stop.e2e.mjs tests/e2e/b-keyboard.e2e.mjs tests/e2e/b-layout.e2e.mjs tests/e2e/b-settings.e2e.mjs",
++    "test:e2e": "node --test --test-concurrency=1 tests/e2e/b-navigation.e2e.mjs tests/e2e/b-selection-routing.e2e.mjs tests/e2e/b-billing-stop.e2e.mjs tests/e2e/b-keyboard.e2e.mjs tests/e2e/b-layout.e2e.mjs tests/e2e/b-settings.e2e.mjs tests/e2e/b-details.e2e.mjs",
+     "db:migrate": "tsx scripts/migrate.ts",
+     "build:webpack": "next build --webpack"
+   },
+diff --git a/src/components/b/Answer.tsx b/src/components/b/Answer.tsx
+index 834d5e8..51f3a1d 100644
+--- a/src/components/b/Answer.tsx
++++ b/src/components/b/Answer.tsx
+@@ -11,9 +11,9 @@ import { ChevronDown, Copy, CornerDownRight, RotateCw } from 'lucide-react';
+ import { useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+ import { paidWarning, seatBilling } from '@/lib/client/billing';
+ import { seatLabel } from '@/lib/client/labels';
+-import { sentReport } from '@/lib/client/sent';
++import { sentView } from '@/lib/client/sentRecord';
+ import { TOOL_SCOPE } from '@/lib/client/scope';
+-import { CHAIRMAN_BUDGET_CHARS, NEARBY_CHARS, NEARBY_WINDOW, REFERENCE_CHARS } from '@/lib/orchestration/context';
++import { CHAIRMAN_BUDGET_CHARS, NEARBY_WINDOW } from '@/lib/orchestration/context';
+ import { clockTime, fullTime, isInFlight, MODE_LABEL } from '@/lib/client/view';
+ import { getParticipant } from '@/lib/council/defaults';
+ import { BUSY_REASON, describeResponseActions, type ResponseActionItem } from '@/lib/orchestration/action-info';
+@@ -105,11 +105,11 @@ export function RetryControl({ message }: { message: Message }) {
+   );
+ }
+ 
+-/** What this answer was: who, when, how it was paid for, and what was sent to the model (worked out when opened). */
++/** What this answer was: who, when, how it was paid for, and what was sent to the model, as recorded at the time. */
+ export function AnswerDetails({ message }: { message: Message }) {
+-  const { messagesById, messages, settings } = useB();
++  const { messagesById } = useB();
+   const [open, setOpen] = useState(false);
+-  const report = useMemo(() => (open ? sentReport(message, messages, settings) : null), [open, message, messages, settings]);
++  const view = useMemo(() => (open ? sentView(message, messagesById) : null), [open, message, messagesById]);
+   if (isInFlight(message)) return null;
+   const paidBy =
+     message.billing === 'mock'
+@@ -120,7 +120,8 @@ export function AnswerDetails({ message }: { message: Message }) {
+           ? `Your ${message.providerId === 'openai' ? 'ChatGPT' : message.providerId === 'anthropic' ? 'Claude' : 'Grok'} plan (counts toward its usage limits)`
+           : 'Unknown';
+   const n = (x: number) => x.toLocaleString('en-US');
+-  const cut = report?.exact ? report.items.filter((i) => i.sent < i.total).length : 0;
++  const who = (m: Message | null, id: string) => (!m ? 'A message' : m.authorType === 'user' ? (id === message.requestMessageId ? 'Your request' : 'You') : authorTitle(m));
++  const plural = (k: number, word: string) => `${k} ${word}${k === 1 ? '' : 's'}`;
+   return (
+     <details className="b-details" onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+       <summary>Details: what was sent to {authorName(message)}</summary>
+@@ -138,45 +139,43 @@ export function AnswerDetails({ message }: { message: Message }) {
+           </>
+         )}
+       </dl>
+-      {open && message.contextMessageIds.length > 0 && (
++      {view?.recorded && view.rows.length > 0 && (
+         <>
+           <p style={{ marginTop: 10 }}>
+-            Sent with {message.contextMessageIds.length} earlier message{message.contextMessageIds.length === 1 ? '' : 's'}
+-            {report?.exact ? (cut ? `; ${cut} of them cut to a limit:` : ', each complete:') : ':'}
++            Recorded when it was sent: {plural(view.rows.length, 'earlier message')}
++            {view.rows.some((r) => r.sent < r.total) ? `, ${view.rows.filter((r) => r.sent < r.total).length} of them cut to a limit` : ', each complete'}.
+           </p>
+           <ul>
+-            {(report?.exact ? report.items.map((i) => i.id) : message.contextMessageIds).map((id) => {
+-              const m = messagesById.get(id);
+-              if (!m) return null;
+-              const item = report?.exact ? report.items.find((i) => i.id === id) : undefined;
+-              return (
+-                <li key={id}>
+-                  <span className="who">{m.authorType === 'user' ? (id === message.requestMessageId ? 'Your request' : 'You') : authorTitle(m)}</span>
+-                  {item && item.sent < item.total && (
+-                    <span style={{ color: 'var(--color-gold-2)', flex: 'none' }}>
+-                      first {n(item.sent)} of {n(item.total)} characters
+-                    </span>
+-                  )}
+-                  {item && item.sent >= item.total && <span style={{ color: 'var(--color-muted)', flex: 'none' }}>complete</span>}
+-                  <span className="sn">{excerpt(m.content, 140)}</span>
+-                </li>
+-              );
+-            })}
++            {view.rows.map((r) => (
++              <li key={r.id}>
++                <span className="who">{who(r.message, r.id)}</span>
++                {r.sent < r.total ? (
++                  <span style={{ color: 'var(--color-gold-2)', flex: 'none' }}>
++                    first {n(r.sent)} of {n(r.total)} characters
++                  </span>
++                ) : (
++                  <span style={{ color: 'var(--color-muted)', flex: 'none' }}>complete</span>
++                )}
++                {r.state === 'same' && r.message && <span className="sn">{excerpt(r.message.content, 140)}</span>}
++                {r.state === 'replaced' && <span className="sn">replaced since (Retry); the text sent then isn&apos;t kept</span>}
++                {r.state === 'gone' && <span className="sn">no longer in this conversation</span>}
++              </li>
++            ))}
+           </ul>
+-          {report?.exact && report.omitted.length > 0 && (
++          {view.omitted.length > 0 && (
+             <p style={{ marginTop: 8 }}>
+-              {report.omitted.length} older message{report.omitted.length === 1 ? ' was' : 's were'} left out: the Chairman reads newest first, up to about{' '}
+-              {n(CHAIRMAN_BUDGET_CHARS)} characters in all.
+-            </p>
+-          )}
+-          {!report?.exact && (
+-            <p style={{ marginTop: 8 }}>
+-              Exactly how much of each message was sent can&apos;t be worked out again here (the conversation has changed since). Each was sent complete or cut to
+-              its limit: {n(REFERENCE_CHARS)} characters for an attached answer, about {n(NEARBY_CHARS)} for a recent message.
++              {plural(view.omitted.length, 'older message')} {view.omitted.length === 1 ? 'was' : 'were'} left out by the Chairman&apos;s limit of about{' '}
++              {n(CHAIRMAN_BUDGET_CHARS)} characters: {view.omitted.map((o) => who(o.message, o.id)).join(', ')}.
+             </p>
+           )}
+         </>
+       )}
++      {view && !view.recorded && view.ids.length > 0 && (
++        <p style={{ marginTop: 10 }}>
++          <b>Not recorded.</b> This answer was made before Round Table kept a record of what was sent (or it has changed since). It included{' '}
++          {plural(view.ids.length, 'earlier message')}; how much of each was sent, and which version, was not recorded.
++        </p>
++      )}
+     </details>
+   );
+ }
+diff --git a/src/lib/client/sent.ts b/src/lib/client/sent.ts
+deleted file mode 100644
+index fb50c7a..0000000
+--- a/src/lib/client/sent.ts
++++ /dev/null
+@@ -1,52 +0,0 @@
+-/**
+- * What was actually sent to a model with one answer, for its Details: which
+- * earlier messages, whether each went complete or cut to its limit, and (for
+- * the Chairman) which older messages were left out by the character budget.
+- *
+- * Worked out by running the real buildContext() again on the conversation as
+- * it was when the answer was requested (messages created after it are left
+- * aside). It is reported as exact only when that reproduces the stored list
+- * of included messages; otherwise Details says the lengths can't be worked
+- * out again, rather than guessing. Display only.
+- */
+-import { buildContext } from '../orchestration/context';
+-import type { CouncilSettings, Message } from '../types';
+-
+-export interface SentItem {
+-  id: string;
+-  /** Characters sent. */
+-  sent: number;
+-  /** Characters in the message. */
+-  total: number;
+-}
+-
+-export interface SentReport {
+-  /** True when the stored list of included messages was reproduced. */
+-  exact: boolean;
+-  /** In conversation order (exact reports only). */
+-  items: SentItem[];
+-  /** Left out by the Chairman's character budget (exact reports only). */
+-  omitted: string[];
+-}
+-
+-export function sentReport(message: Message, all: Message[], settings: CouncilSettings): SentReport {
+-  const none: SentReport = { exact: false, items: [], omitted: [] };
+-  if (!message.job || message.authorType !== 'model') return none;
+-  const atTheTime = [...all].filter((m) => m.seq < message.seq || m.id === message.id).sort((a, b) => a.seq - b.seq);
+-  const request = message.requestMessageId ? (all.find((m) => m.id === message.requestMessageId) ?? null) : null;
+-  let built;
+-  try {
+-    built = buildContext({ job: message.job, messages: atTheTime, requestMessage: request, selfMessageId: message.id, settings });
+-  } catch {
+-    return none;
+-  }
+-  const stored = new Set(message.contextMessageIds);
+-  const again = new Set(built.includedMessageIds);
+-  const same = stored.size === again.size && [...stored].every((id) => again.has(id));
+-  if (!same) return none;
+-  return {
+-    exact: true,
+-    items: built.includedMessageIds.map((id) => ({ id, sent: built.sentChars[id]?.sent ?? 0, total: built.sentChars[id]?.total ?? 0 })),
+-    omitted: built.omittedMessageIds,
+-  };
+-}
+diff --git a/src/lib/client/sentRecord.ts b/src/lib/client/sentRecord.ts
+new file mode 100644
+index 0000000..b11cf67
+--- /dev/null
++++ b/src/lib/client/sentRecord.ts
+@@ -0,0 +1,43 @@
++/**
++ * Details: what was sent with an answer, read from the record kept at send
++ * time (Message.contextReport), never worked out again afterwards.
++ *
++ *   - The record lists each earlier message with the characters sent, its
++ *     length then and a fingerprint of its text then.
++ *   - A message whose text has changed since (Retry replaces text under the
++ *     same id) is reported as replaced; its current text is not shown as what
++ *     was sent.
++ *   - An answer without a usable record (made before 1.5.0 preview.3, or whose
++ *     own text no longer matches its record) is "not recorded".
++ *
++ * Display only.
++ */
++import { textFingerprint } from '../fingerprint';
++import type { Message } from '../types';
++
++export interface SentRow {
++  id: string;
++  /** Characters sent, and the message's length then. */
++  sent: number;
++  total: number;
++  /** same: its text is still what was sent; replaced: changed since (e.g. retried); gone: no longer in the conversation. */
++  state: 'same' | 'replaced' | 'gone';
++  message: Message | null;
++}
++
++export type SentView =
++  | { recorded: true; rows: SentRow[]; omitted: { id: string; message: Message | null }[] }
++  | { recorded: false; ids: string[] };
++
++export function sentView(answer: Message, byId: Map<string, Message>): SentView {
++  const r = answer.contextReport;
++  if (!r || r.answer !== textFingerprint(answer.content)) return { recorded: false, ids: answer.contextMessageIds };
++  return {
++    recorded: true,
++    rows: r.items.map((i) => {
++      const m = byId.get(i.id) ?? null;
++      return { id: i.id, sent: i.sent, total: i.total, state: !m ? 'gone' : textFingerprint(m.content) === i.fp ? 'same' : 'replaced', message: m };
++    }),
++    omitted: r.omitted.map((id) => ({ id, message: byId.get(id) ?? null })),
++  };
++}
+diff --git a/src/lib/db/migrations.ts b/src/lib/db/migrations.ts
+index 1638da5..122cca2 100644
+--- a/src/lib/db/migrations.ts
++++ b/src/lib/db/migrations.ts
+@@ -65,4 +65,11 @@ export const MIGRATIONS: Migration[] = [
+     // 'plan' (subscription), 'api' (paid key) or 'mock'. Rows from 1.2 and earlier stay NULL.
+     sql: `ALTER TABLE messages ADD COLUMN billing TEXT;`,
+   },
++  {
++    version: 3,
++    name: 'record what each answer was sent, as it was sent',
++    // JSON ContextReport (lengths and fingerprints only). Rows from before stay NULL: "not recorded".
++    // Additive: earlier versions of Round Table ignore the column.
++    sql: `ALTER TABLE messages ADD COLUMN context_report TEXT;`,
++  },
+ ];
+diff --git a/src/lib/db/repo.ts b/src/lib/db/repo.ts
+index ea31d2c..b2fef3d 100644
+--- a/src/lib/db/repo.ts
++++ b/src/lib/db/repo.ts
+@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
+ import { DEFAULT_SETTINGS, normalizeSettings, reconcileSettings } from '../council/defaults';
+ import type {
+   AuthorType,
++  ContextReport,
++  ContextReportItem,
+   Conversation,
+   ConversationSummary,
+   CouncilSettings,
+@@ -112,6 +114,7 @@ interface MessageRow {
+   mentions: string;
+   job: string | null;
+   billing: string | null;
++  context_report?: string | null;
+ }
+ 
+ function parseJson<T>(s: string | null, fallback: T): T {
+@@ -151,9 +154,24 @@ const toMessage = (r: MessageRow): Message => ({
+   mentions: parseJson<string[]>(r.mentions, []),
+   job: parseJson<JobSpec | null>(r.job, null),
+   billing: r.billing === 'plan' || r.billing === 'api' || r.billing === 'mock' ? r.billing : null,
++  contextReport: parseReport(r.context_report ?? null),
+ });
+ 
+-export type MessageDraft = Omit<Message, 'id' | 'seq' | 'createdAt' | 'billing'> & { id?: string; createdAt?: string; billing?: Message['billing'] };
++/** A stored ContextReport, or null if missing or not in the expected shape (never guessed). */
++function parseReport(s: string | null): ContextReport | null {
++  const r = parseJson<ContextReport | null>(s, null);
++  if (!r || r.v !== 1 || typeof r.answer !== 'string' || !Array.isArray(r.items) || !Array.isArray(r.omitted)) return null;
++  const okItem = (i: ContextReportItem) =>
++    i && typeof i.id === 'string' && Number.isFinite(i.sent) && Number.isFinite(i.total) && typeof i.fp === 'string';
++  if (!r.items.every(okItem) || !r.omitted.every((x) => typeof x === 'string')) return null;
++  return r;
++}
++
++export type MessageDraft = Omit<Message, 'id' | 'seq' | 'createdAt' | 'billing' | 'contextReport'> & {
++  id?: string;
++  createdAt?: string;
++  billing?: Message['billing'];
++};
+ 
+ export function insertMessage(db: DB, d: MessageDraft): Message {
+   const id = d.id ?? newId();
+@@ -200,7 +218,19 @@ export function insertMessage(db: DB, d: MessageDraft): Message {
+ export type MessagePatch = Partial<
+   Pick<
+     Message,
+-    'content' | 'status' | 'error' | 'usage' | 'costUsd' | 'latencyMs' | 'completedAt' | 'contextMessageIds' | 'modelId' | 'providerId' | 'displayName' | 'billing'
++    | 'content'
++    | 'status'
++    | 'error'
++    | 'usage'
++    | 'costUsd'
++    | 'latencyMs'
++    | 'completedAt'
++    | 'contextMessageIds'
++    | 'modelId'
++    | 'providerId'
++    | 'displayName'
++    | 'billing'
++    | 'contextReport'
+   >
+ >;
+ 
+@@ -217,6 +247,7 @@ const COLUMN: Record<keyof MessagePatch, string> = {
+   providerId: 'provider_id',
+   displayName: 'display_name',
+   billing: 'billing',
++  contextReport: 'context_report',
+ };
+ 
+ /**
+@@ -230,7 +261,8 @@ export function updateMessage(db: DB, id: string, patch: MessagePatch): Message
+     const values: Record<string, string | number | null> = { id };
+     for (const k of keys) {
+       const v = patch[k];
+-      values[k] = k === 'usage' || k === 'contextMessageIds' ? (v == null ? null : JSON.stringify(v)) : ((v ?? null) as string | number | null);
++      values[k] =
++        k === 'usage' || k === 'contextMessageIds' || k === 'contextReport' ? (v == null ? null : JSON.stringify(v)) : ((v ?? null) as string | number | null);
+     }
+     db.prepare(`UPDATE messages SET ${sets} WHERE id = @id`).run(values);
+   }
+diff --git a/src/lib/fingerprint.ts b/src/lib/fingerprint.ts
+new file mode 100644
+index 0000000..e18aea1
+--- /dev/null
++++ b/src/lib/fingerprint.ts
+@@ -0,0 +1,14 @@
++/**
++ * A short fingerprint of a text: its length plus a 32-bit FNV-1a hash. Used
++ * to tell whether a message's text is still the version that was sent to a
++ * model (Retry replaces a message's text under the same id). Pure, so the
++ * server and the browser compute the same value. Not a security measure.
++ */
++export function textFingerprint(text: string): string {
++  let h = 0x811c9dc5;
++  for (let i = 0; i < text.length; i++) {
++    h ^= text.charCodeAt(i);
++    h = Math.imul(h, 0x01000193) >>> 0;
++  }
++  return `${text.length.toString(36)}.${h.toString(36)}`;
++}
+diff --git a/src/lib/orchestration/context.ts b/src/lib/orchestration/context.ts
+index b2f2892..4dad16c 100644
+--- a/src/lib/orchestration/context.ts
++++ b/src/lib/orchestration/context.ts
+@@ -98,17 +98,24 @@ function selectNearby(before: Message[], exclude: Set<string>): Message[] {
+   return before.filter((m) => isContextual(m) && !exclude.has(m.id)).slice(-NEARBY_WINDOW);
+ }
+ 
+-/** Full discussion for the Chairman: from the anchor onward, newest kept first when over budget. */
++/**
++ * Full discussion for the Chairman: from the anchor onward, newest kept first when over budget.
++ * Only messages the request could see compete for the budget: those written before it (`cutoff`)
++ * and its explicit material (which includes a previous stage's answers). So a Retry after the
++ * conversation has grown sends what the original request had, and later messages never push
++ * its older ones out.
++ */
+ function selectChairmanDiscussion(
+   all: Message[],
+   anchor: Message | null,
+   material: Set<string>,
+   selfMessageId: string | null,
++  cutoff: number,
+   omitted: Message[] = [],
+ ): Message[] {
+   const start = anchor ? anchor.seq : -Infinity;
+   const pool = all.filter(
+-    (m) => m.id !== selfMessageId && ((m.seq >= start && isContextual(m)) || (material.has(m.id) && isUsable(m))),
++    (m) => m.id !== selfMessageId && ((m.seq >= start && m.seq < cutoff && isContextual(m)) || (material.has(m.id) && isUsable(m))),
+   );
+   const kept: Message[] = [];
+   let budget = CHAIRMAN_BUDGET_CHARS;
+@@ -159,9 +166,7 @@ export function buildContext(input: ContextInput): BuiltContext {
+   if (CHAIRMAN_MODES.has(job.mode)) {
+     // ---- Chairman: the complete relevant discussion, chronologically ----------
+     const material = new Set(referenced.map((m) => m.id));
+-    const discussion = selectChairmanDiscussion(messages, anchor, material, selfMessageId, omitted).filter(
+-      (m) => m.seq < cutoff || material.has(m.id),
+-    );
++    const discussion = selectChairmanDiscussion(messages, anchor, material, selfMessageId, cutoff, omitted);
+     if (discussion.length) {
+       sections.push(`## Council discussion\n${discussion.map((m) => renderMessage(m, selfId, settings, REFERENCE_CHARS, sentChars)).join('\n\n')}`);
+       discussion.forEach((m) => included.add(m.id));
+@@ -234,7 +239,7 @@ export function buildContext(input: ContextInput): BuiltContext {
+           ? 'Material under review'
+           : job.mode === 'redteam'
+             ? "Council's current conclusion"
+-            : 'Referenced messages (included in full)';
++            : 'Referenced messages';
+       sections.push(`## ${heading}\n${material.map((m) => renderMessage(m, selfId, settings, REFERENCE_CHARS, sentChars)).join('\n\n')}`);
+       material.forEach((m) => included.add(m.id));
+     }
+@@ -265,6 +270,6 @@ export function buildContext(input: ContextInput): BuiltContext {
+     prompt: sections.join('\n\n'),
+     includedMessageIds: ordered,
+     sentChars,
+-    omittedMessageIds: omitted.filter((m) => m.seq < cutoff || referenced.some((r) => r.id === m.id)).map((m) => m.id),
++    omittedMessageIds: omitted.map((m) => m.id),
+   };
+ }
+diff --git a/src/lib/orchestration/execute.ts b/src/lib/orchestration/execute.ts
+index 44d3ffb..adb23fb 100644
+--- a/src/lib/orchestration/execute.ts
++++ b/src/lib/orchestration/execute.ts
+@@ -19,9 +19,10 @@ import type { DB } from '../db';
+ import { getParticipant, unavailableReason } from '../council/defaults';
+ import { scrubSecrets } from '../providers/keys';
+ import { billingOf, type ProviderResolver } from '../providers/registry';
+-import type { CouncilSettings, JobSpec, Message, ParticipantConfig, TurnEvent, TurnPlan } from '../types';
++import type { ContextReport, CouncilSettings, JobSpec, Message, ParticipantConfig, TurnEvent, TurnPlan } from '../types';
+ import { estimateCostUsd } from '../usage';
+-import { buildContext } from './context';
++import { textFingerprint } from '../fingerprint';
++import { buildContext, type BuiltContext } from './context';
+ import { THIS_REQUEST } from './plan';
+ import { DEFAULT_TITLE, titleFromText } from './titles';
+ 
+@@ -148,6 +149,8 @@ export async function retryMessage(deps: ExecuteDeps, messageId: string): Promis
+     content: '',
+     status: 'waiting',
+     error: null,
++    // The previous send's record no longer describes this answer; the retry writes a new one.
++    contextReport: null,
+     usage: null,
+     costUsd: null,
+     latencyMs: null,
+@@ -195,6 +198,27 @@ function createPlaceholder(deps: ExecuteDeps, conversationId: string, job: JobSp
+   });
+ }
+ 
++/**
++ * What was sent, recorded at send time (for Details): for each included
++ * message, the characters sent, its length and a fingerprint of its text, so a
++ * later Retry that replaces that text can be recognized. Written with the
++ * answer's final text, whose own fingerprint it carries.
++ */
++function contextRecord(ctx: BuiltContext, history: Message[], answerText: string): ContextReport {
++  const byId = new Map(history.map((m) => [m.id, m]));
++  return {
++    v: 1,
++    answer: textFingerprint(answerText),
++    items: ctx.includedMessageIds.map((id) => ({
++      id,
++      sent: ctx.sentChars[id]?.sent ?? 0,
++      total: ctx.sentChars[id]?.total ?? 0,
++      fp: textFingerprint(byId.get(id)?.content ?? ''),
++    })),
++    omitted: ctx.omittedMessageIds,
++  };
++}
++
+ async function runJob(deps: ExecuteDeps, message: Message, job: JobSpec, request: Message | null): Promise<Message | null> {
+   const { db, emit, settings } = deps;
+ 
+@@ -230,15 +254,18 @@ async function runJob(deps: ExecuteDeps, message: Message, job: JobSpec, request
+ 
+     const started = Date.now();
+     let content = '';
++    let record: ((answerText: string) => ContextReport) | null = null;
+     try {
+       const provider = deps.resolveProvider(participant);
++      const history = getMessages(db, message.conversationId);
+       const ctx = buildContext({
+         job,
+-        messages: getMessages(db, message.conversationId),
++        messages: history,
+         requestMessage: request,
+         selfMessageId: message.id,
+         settings,
+       });
++      record = (answerText) => contextRecord(ctx, history, answerText);
+       const thinking = update({ contextMessageIds: ctx.includedMessageIds, status: 'thinking' });
+       if (!thinking) return null;
+       emitMessage(thinking);
+@@ -286,6 +313,7 @@ async function runJob(deps: ExecuteDeps, message: Message, job: JobSpec, request
+         costUsd: billing === 'api' ? estimateCostUsd(provider.id, participant.modelId, result.usage) : billing === 'mock' ? 0 : null,
+         latencyMs: Date.now() - started,
+         completedAt: new Date().toISOString(),
++        contextReport: record(text),
+       });
+       emitMessage(done);
+       return done;
+@@ -300,6 +328,8 @@ async function runJob(deps: ExecuteDeps, message: Message, job: JobSpec, request
+         error: reason,
+         latencyMs: Date.now() - started,
+         completedAt: new Date().toISOString(),
++        // What was sent with the request is known once the context was built, also when the answer failed or was stopped.
++        contextReport: record ? record(content) : null,
+       });
+       emitMessage(failed);
+       return failed;
+diff --git a/src/lib/types.ts b/src/lib/types.ts
+index 3a349de..d7f105e 100644
+--- a/src/lib/types.ts
++++ b/src/lib/types.ts
+@@ -257,6 +257,37 @@ export interface Message {
+   mentions: string[];
+   /** For model messages: the job that produced it (used for retry). */
+   job: JobSpec | null;
++  /**
++   * For model messages from 1.5.0 preview.3 on: what was sent with the request
++   * that produced this text, recorded at the time. Null for older answers
++   * (and while an answer is being written or retried): "not recorded".
++   */
++  contextReport: ContextReport | null;
++}
++
++/**
++ * The send-time record behind an answer's Details. Small: lengths and
++ * fingerprints, never the texts themselves.
++ */
++export interface ContextReport {
++  /** Format version. */
++  v: 1;
++  /** Fingerprint of this answer's own text when the record was written; a record whose answer text has changed since (e.g. retried by an older version) is not used. */
++  answer: string;
++  /** Each earlier message sent with the request, in conversation order. */
++  items: ContextReportItem[];
++  /** Chairman requests: messages left out by the character budget. */
++  omitted: string[];
++}
++
++export interface ContextReportItem {
++  id: string;
++  /** Characters of the message that were sent. */
++  sent: number;
++  /** Its length then. */
++  total: number;
++  /** Fingerprint of its text then (see lib/fingerprint.ts). */
++  fp: string;
+ }
+ 
+ export interface Conversation {
+diff --git a/tests/context-honesty.test.ts b/tests/context-honesty.test.ts
+index db020d2..5865fbe 100644
+--- a/tests/context-honesty.test.ts
++++ b/tests/context-honesty.test.ts
+@@ -13,7 +13,7 @@
+ import { describe, expect, it } from 'vitest';
+ import { openDatabase } from '../src/lib/db';
+ import { createConversation, getMessages } from '../src/lib/db/repo';
+-import { sentReport } from '../src/lib/client/sent';
++import { sentView } from '../src/lib/client/sentRecord';
+ import { TOOL_SCOPE } from '../src/lib/client/scope';
+ import { buildContext, CHAIRMAN_BUDGET_CHARS, NEARBY_CHARS, REFERENCE_CHARS } from '../src/lib/orchestration/context';
+ import { runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
+@@ -55,6 +55,11 @@ function table(replies: Record<string, string> = {}) {
+ const long = (chars: number, tag: string) => `${`${tag} `.repeat(Math.ceil(chars / (tag.length + 1))).slice(0, chars - 12)}END-${tag.slice(0, 7)}`.padEnd(chars, '.');
+ const lastPrompt = (t: ReturnType<typeof table>, seat: string) => t.calls.filter((c) => c.seat === seat).at(-1)!.request.messages.map((m) => m.content).join('\n');
+ const byMode = (all: Message[], mode: Message['mode']) => all.find((m) => m.mode === mode)!;
++/** The send-time record of an answer, as Details reads it. */
++const recordOf = (m: Message) => {
++  expect(m.contextReport, 'a record was kept').not.toBeNull();
++  return m.contextReport!;
++};
+ 
+ describe('a long answer is cut, and Details says so', () => {
+   it('a 31,000-character answer reaches the Chairman cut to 30,000; the report shows exactly that', async () => {
+@@ -72,9 +77,8 @@ describe('a long answer is cut, and Details says so', () => {
+     expect(prompt).toMatch(/…\[truncated 1000 characters\]/);
+ 
+     // Details: worked out from the real buildContext(), and it matches what was stored.
+-    const report = sentReport(synthesis, all, s);
+-    expect(report.exact).toBe(true);
+-    expect(report.items.find((i) => i.id === claude.id)).toEqual({ id: claude.id, sent: REFERENCE_CHARS, total: 31_000 });
++    const report = recordOf(synthesis);
++    expect(report.items.find((i) => i.id === claude.id)).toMatchObject({ id: claude.id, sent: REFERENCE_CHARS, total: 31_000 });
+     const others = report.items.filter((i) => i.id !== claude.id);
+     expect(others.every((i) => i.sent === i.total)).toBe(true);
+ 
+@@ -92,9 +96,8 @@ describe('a long answer is cut, and Details says so', () => {
+     const grok = t.messages().find((m) => m.participantId === 'grok')!;
+     await t.ask('@Claude a new thought, unrelated'); // directed: grok's answer is only among the recent messages
+     const reply = t.messages().filter((m) => m.participantId === 'claude').at(-1)!;
+-    const report = sentReport(reply, t.messages(), s);
+-    expect(report.exact).toBe(true);
+-    expect(report.items.find((i) => i.id === grok.id)).toEqual({ id: grok.id, sent: NEARBY_CHARS, total: 5_000 });
++    const report = recordOf(reply);
++    expect(report.items.find((i) => i.id === grok.id)).toMatchObject({ id: grok.id, sent: NEARBY_CHARS, total: 5_000 });
+   });
+ });
+ 
+@@ -115,8 +118,7 @@ describe("over the Chairman's character budget, older messages are left out", ()
+     expect(synthesis.referencedMessageIds).toContain(openai.id); // ... although the planner referenced it
+     expect(lastPrompt(t, 'openai')).not.toContain('OPENAIOLD');
+ 
+-    const report = sentReport(synthesis, all, s);
+-    expect(report.exact).toBe(true);
++    const report = recordOf(synthesis);
+     expect(report.omitted).toEqual([openai.id]);
+     const sentTotal = report.items.reduce((n, i) => n + i.total, 0);
+     expect(sentTotal).toBeLessThanOrEqual(CHAIRMAN_BUDGET_CHARS);
+@@ -137,7 +139,8 @@ describe('the Chairman is not limited to 40 answers', () => {
+     const modelAnswers = synthesis.contextMessageIds.map((id) => all.find((m) => m.id === id)!).filter((m) => m.authorType === 'model');
+     expect(synthesis.referencedMessageIds).toHaveLength(MAX_CHAIRMAN_MATERIAL);
+     expect(modelAnswers).toHaveLength(48);
+-    expect(sentReport(synthesis, all, s)).toMatchObject({ exact: true, omitted: [] });
++    expect(recordOf(synthesis).omitted).toEqual([]);
++    expect(recordOf(synthesis).items.filter((i) => all.find((m) => m.id === i.id)!.authorType === 'model')).toHaveLength(48);
+     for (const scope of Object.values(TOOL_SCOPE)) expect(Object.values(scope).join(' ')).not.toMatch(/\b40\b/);
+   });
+ });
+@@ -172,14 +175,18 @@ describe('follow-ups: who is asked now, and who can see them later', () => {
+ });
+ 
+ describe('Details never guesses', () => {
+-  it('when the conversation no longer reproduces what was stored, the report is not exact', async () => {
++  it('an answer without a record (older versions) is "not recorded"; a message gone since is reported as gone', async () => {
+     const t = table();
+     await t.ask('Q1: what is the plan?');
+     await t.act({ kind: 'synthesize' });
+     const all = t.messages();
+     const synthesis = byMode(all, 'synthesis');
+-    const withoutOne = all.filter((m) => m.participantId !== 'grok' || m.mode !== 'independent');
+-    expect(sentReport(synthesis, withoutOne, s).exact).toBe(false);
++    const byId = new Map(all.map((m) => [m.id, m]));
++    expect(sentView({ ...synthesis, contextReport: null }, byId)).toEqual({ recorded: false, ids: synthesis.contextMessageIds });
++    const grok = all.find((m) => m.participantId === 'grok' && m.mode === 'independent')!;
++    const withoutGrok = new Map(all.filter((m) => m.id !== grok.id).map((m) => [m.id, m]));
++    const view = sentView(synthesis, withoutGrok);
++    expect(view.recorded && view.rows.find((r) => r.id === grok.id)?.state).toBe('gone');
+     // And building the context is unchanged by the reporting: same prompt with or without reading the report.
+     const request = all.find((m) => m.id === synthesis.requestMessageId)!;
+     const before = all.filter((m) => m.seq < synthesis.seq);
+diff --git a/tests/e2e/b-details.e2e.mjs b/tests/e2e/b-details.e2e.mjs
+new file mode 100644
+index 0000000..4f31cc1
+--- /dev/null
++++ b/tests/e2e/b-details.e2e.mjs
+@@ -0,0 +1,92 @@
++/**
++ * 1.5.0 preview.3: Details reads the record kept when an answer was sent.
++ *
++ * In a real browser against a simulated server. Two states that the
++ * simulation can't produce by itself are made directly in the throwaway
++ * database, exactly as they would be left by the real events:
++ *   - an attached answer whose text was replaced later (what Retry does), and
++ *   - an answer saved by an earlier version, which has no record.
++ */
++import assert from 'node:assert/strict';
++import path from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { after, before, describe, test } from 'node:test';
++import { apiMessages, apiTurn, openAt } from './b-helpers.mjs';
++import { dataDirOf, launchBrowser, startServer, stopAll } from './harness.mjs';
++
++let browser;
++let base;
++let db;
++const DESKTOP = { viewport: { width: 1440, height: 900 } };
++
++before(async () => {
++  base = await startServer({ mock: true, env: { ROUND_TABLE_MOCK_LONG: '1', ROUND_TABLE_MOCK_SPEED: '8' } });
++  browser = await launchBrowser();
++  db = new DatabaseSync(path.join(dataDirOf(base), 'round-table.db'));
++  db.exec('PRAGMA busy_timeout = 3000');
++});
++after(async () => {
++  db?.close();
++  await browser?.close();
++  await stopAll();
++});
++
++async function openSynthesisDetails(page, t) {
++  await openAt(page, base, { t, tab: 'combine' });
++  const result = page.locator('.b-results .b-exchange').first();
++  const details = result.locator('details').first();
++  await details.locator('summary').click();
++  return details;
++}
++
++describe('Details: what was sent, as recorded', () => {
++  test('an answer replaced after the summary is reported as replaced, with its original length, and its new text is not shown as sent', async () => {
++    const t = await apiTurn(base, { type: 'message', text: 'Details test: which logger should we use?' });
++    await apiTurn(base, { type: 'action', conversationId: t, action: { kind: 'synthesize' } });
++    const msgs = await apiMessages(base, t);
++    const claude = msgs.find((m) => m.participantId === 'claude' && m.mode === 'independent');
++    const length = claude.content.trim().length;
++    // What a Retry leaves behind: the same id, a new text.
++    db.prepare('UPDATE messages SET content = ? WHERE id = ?').run('REPLACEMENT TEXT FROM A LATER RETRY', claude.id);
++
++    const page = await browser.newPage(DESKTOP);
++    const details = await openSynthesisDetails(page, t);
++    await details.getByText(/^Recorded when it was sent/).waitFor();
++    const text = await details.innerText();
++    assert.match(text, /Claude\s*complete\s*replaced since \(Retry\); the text sent then isn't kept/);
++    assert.doesNotMatch(text, /REPLACEMENT TEXT FROM A LATER RETRY/);
++    // The record kept the length that was sent.
++    const synthesis = (await apiMessages(base, t)).find((m) => m.mode === 'synthesis');
++    assert.equal(synthesis.contextReport.items.find((i) => i.id === claude.id).total, length);
++    await page.close();
++  });
++
++  test('an answer saved by an earlier version (no record) says "Not recorded" and shows no excerpts', async () => {
++    const t = await apiTurn(base, { type: 'message', text: 'Old record test: which database?' });
++    await apiTurn(base, { type: 'action', conversationId: t, action: { kind: 'synthesize' } });
++    const synthesis = (await apiMessages(base, t)).find((m) => m.mode === 'synthesis');
++    db.prepare('UPDATE messages SET context_report = NULL WHERE id = ?').run(synthesis.id);
++
++    const page = await browser.newPage(DESKTOP);
++    const details = await openSynthesisDetails(page, t);
++    await details.getByText(/^Not recorded\./).waitFor();
++    const text = await details.innerText();
++    assert.match(text, /how much of each was sent, and which version, was not recorded/);
++    assert.doesNotMatch(text, /complete|first [\d,]+ of/);
++    assert.equal(await details.locator('li').count(), 0);
++    await page.close();
++  });
++
++  test('a fresh answer reports each earlier message as complete or cut, with its text as sent', async () => {
++    const t = await apiTurn(base, { type: 'message', text: 'Fresh record test: which queue?' });
++    await apiTurn(base, { type: 'action', conversationId: t, action: { kind: 'synthesize' } });
++    const page = await browser.newPage(DESKTOP);
++    const details = await openSynthesisDetails(page, t);
++    await details.getByText(/^Recorded when it was sent/).waitFor();
++    const rows = await details.locator('li').allInnerTexts();
++    assert.ok(rows.length >= 4, `rows: ${rows.length}`);
++    for (const r of rows) assert.match(r, /complete|first [\d,]+ of [\d,]+ characters/);
++    assert.doesNotMatch(await details.innerText(), /replaced since|Not recorded|in full/);
++    await page.close();
++  });
++});
+diff --git a/tests/e2e/b-keyboard.e2e.mjs b/tests/e2e/b-keyboard.e2e.mjs
+index ae1b63b..1d4acb7 100644
+--- a/tests/e2e/b-keyboard.e2e.mjs
++++ b/tests/e2e/b-keyboard.e2e.mjs
+@@ -118,9 +118,9 @@ describe('reading and acting', () => {
+     // Details says what was sent, and never claims "in full".
+     const details = page.locator('.b-exchange').last().locator('details');
+     await details.locator('summary').click();
+-    await details.getByText(/^Sent with/).waitFor();
++    await details.getByText(/^Recorded when it was sent/).waitFor();
+     const text = await details.innerText();
+-    assert.match(text, /Sent with \d+ earlier messages?/);
++    assert.match(text, /Recorded when it was sent: \d+ earlier messages?/);
+     assert.match(text, /complete|first [\d,]+ of [\d,]+ characters/);
+     assert.doesNotMatch(text, /in full/);
+     // The follow-up box tells the truth about who sees it later.
+diff --git a/tests/e2e/harness.mjs b/tests/e2e/harness.mjs
+index 98234e4..ad26a13 100644
+--- a/tests/e2e/harness.mjs
++++ b/tests/e2e/harness.mjs
+@@ -51,7 +51,7 @@ export async function startServer({ mock, env: extra = {} }) {
+     env,
+     stdio: ['ignore', 'pipe', 'pipe'],
+   });
+-  servers.push({ child, dataDir });
++  servers.push({ child, dataDir, port });
+   let log = '';
+   child.stdout.on('data', (d) => (log += d));
+   child.stderr.on('data', (d) => (log += d));
+@@ -68,6 +68,12 @@ export async function startServer({ mock, env: extra = {} }) {
+   }
+ }
+ 
++/** The throwaway data folder of a server started here (to check or simulate stored records). */
++export function dataDirOf(url) {
++  const port = Number(new URL(url).port);
++  return servers.find((s) => s.port === port)?.dataDir ?? null;
++}
++
+ /** Your installed Google Chrome, or the browser named by ROUND_TABLE_E2E_BROWSER. */
+ export async function launchBrowser() {
+   const executablePath = process.env.ROUND_TABLE_E2E_BROWSER;
+diff --git a/tests/helpers.ts b/tests/helpers.ts
+index 8ba3392..b20916f 100644
+--- a/tests/helpers.ts
++++ b/tests/helpers.ts
+@@ -61,6 +61,7 @@ function base(m: Partial<Message>): Message {
+     mentions: [],
+     job: null as JobSpec | null,
+     billing: null,
++    contextReport: null,
+     ...m,
+   };
+ }
+diff --git a/tests/send-record.test.ts b/tests/send-record.test.ts
+new file mode 100644
+index 0000000..fb4ab8b
+--- /dev/null
++++ b/tests/send-record.test.ts
+@@ -0,0 +1,211 @@
++/**
++ * 1.5.0 preview.3:
++ *   1. Details is historically accurate: what was sent is recorded at send
++ *      time (lengths, cuts and a fingerprint of each message's text), so a
++ *      later Retry that replaces a message's text under the same id cannot
++ *      rewrite the history of an older answer. Answers without a record say
++ *      "not recorded".
++ *   2. A Chairman Retry budgets only the messages the original request could
++ *      see, so a later, larger round cannot push the original answers out.
++ *   3. The prompt heading for attached messages is neutral.
++ * Real planner, executor, context builder and SQLite (in memory), with
++ * recording fake providers. No model is called.
++ */
++import { describe, expect, it } from 'vitest';
++import { migrate, openDatabase } from '../src/lib/db';
++import { MIGRATIONS } from '../src/lib/db/migrations';
++import { createConversation, getMessages } from '../src/lib/db/repo';
++import { sentView } from '../src/lib/client/sentRecord';
++import { textFingerprint } from '../src/lib/fingerprint';
++import { REFERENCE_CHARS } from '../src/lib/orchestration/context';
++import { retryMessage, runTurn, type ExecuteDeps } from '../src/lib/orchestration/execute';
++import { planAction, planMessageTurn } from '../src/lib/orchestration/plan';
++import type { AIProvider } from '../src/lib/providers/types';
++import type { CouncilAction, Message, ProviderId } from '../src/lib/types';
++import { FakeProvider, settings, type RecordedCall } from './helpers';
++
++const s = settings({ chairmanId: 'openai' });
++
++function table() {
++  const db = openDatabase(':memory:');
++  const convo = createConversation(db);
++  const calls: RecordedCall[] = [];
++  const providers = new Map<string, AIProvider>();
++  const behaviour: Record<string, { reply?: string }> = { openai: {}, claude: {}, grok: {} };
++  const deps: ExecuteDeps = {
++    db,
++    settings: s,
++    emit: () => undefined,
++    persistIntervalMs: 0,
++    resolveProvider: (p) => {
++      if (!providers.has(p.id)) providers.set(p.id, new FakeProvider(p.providerId as ProviderId, p.id, calls, behaviour[p.id]));
++      return providers.get(p.id)!;
++    },
++  };
++  const messages = () => getMessages(db, convo.id);
++  return {
++    db,
++    calls,
++    behaviour,
++    messages,
++    ask: (text: string, parentMessageId: string | null = null) =>
++      runTurn(deps, convo.id, planMessageTurn({ text, parentMessageId, messages: messages(), settings: s })),
++    askRound: (text: string) => runTurn(deps, convo.id, planMessageTurn({ text, newRound: true, messages: messages(), settings: s })),
++    act: (action: CouncilAction) => runTurn(deps, convo.id, planAction(action, messages(), s)),
++    retry: (id: string) => retryMessage(deps, id),
++    lastPrompt: (seat: string) => calls.filter((c) => c.seat === seat).at(-1)!.request.messages.map((m) => m.content).join('\n'),
++  };
++}
++
++/** A text of exactly `chars` characters starting with `head` and ending with `tail`. */
++const text = (chars: number, head: string, tail = `END-${head}`) => `${head} ${'x'.repeat(chars - head.length - tail.length - 2)} ${tail}`;
++const byId = (all: Message[]) => new Map(all.map((m) => [m.id, m]));
++
++describe('1. Details reports what was sent at the time, not what the messages say now', () => {
++  it("summarize a 33,599-character Claude answer, then retry Claude with 21 characters: the summary's record keeps the original 30,000-character report", async () => {
++    const t = table();
++    t.behaviour.claude.reply = text(33_599, 'CLAUDE-ORIGINAL');
++    await t.ask('Q1: what is the plan?');
++    await t.act({ kind: 'synthesize' });
++    const claude = t.messages().find((m) => m.participantId === 'claude' && m.mode === 'independent')!;
++    expect(claude.content).toHaveLength(33_599);
++    const before = t.messages().find((m) => m.mode === 'synthesis')!;
++    const original = before.contextReport!.items.find((i) => i.id === claude.id)!;
++    expect(original).toEqual({ id: claude.id, sent: REFERENCE_CHARS, total: 33_599, fp: textFingerprint(claude.content) });
++
++    // Retry Claude: same id, new 21-character text.
++    t.behaviour.claude.reply = 'A short replacement..';
++    expect(t.behaviour.claude.reply).toHaveLength(21);
++    await t.retry(claude.id);
++    const all = t.messages();
++    expect(all.find((m) => m.id === claude.id)!.content).toBe('A short replacement..');
++
++    // The old summary still reports what it was sent: 30,000 of 33,599 characters of the original.
++    const after = all.find((m) => m.id === before.id)!;
++    expect(after.contextReport).toEqual(before.contextReport);
++    const view = sentView(after, byId(all));
++    expect(view.recorded).toBe(true);
++    if (!view.recorded) return;
++    const row = view.rows.find((r) => r.id === claude.id)!;
++    expect([row.sent, row.total, row.state]).toEqual([REFERENCE_CHARS, 33_599, 'replaced']);
++    // The other answers are unchanged, so they are shown as sent.
++    expect(view.rows.filter((r) => r.id !== claude.id).every((r) => r.state === 'same')).toBe(true);
++
++    // The retried answer has its own, new record (of the retry's send).
++    const retried = all.find((m) => m.id === claude.id)!;
++    expect(retried.contextReport).not.toBeNull();
++    expect(retried.contextReport!.answer).toBe(textFingerprint('A short replacement..'));
++    expect(sentView(retried, byId(all)).recorded).toBe(true);
++  });
++
++  it('a record no longer matching its own answer text (e.g. retried by an older version) is not used: "not recorded"', async () => {
++    const t = table();
++    await t.ask('Q1: what is the plan?');
++    await t.act({ kind: 'synthesize' });
++    const synthesis = t.messages().find((m) => m.mode === 'synthesis')!;
++    const changed = { ...synthesis, content: 'A different text written later without a new record.' };
++    expect(sentView(changed, byId(t.messages()))).toEqual({ recorded: false, ids: synthesis.contextMessageIds });
++  });
++
++  it('a retry clears the record while it runs; a failed or stopped answer keeps a record of what was sent', async () => {
++    const t = table();
++    await t.ask('Q1: what is the plan?');
++    const grok = t.messages().find((m) => m.participantId === 'grok')!;
++    expect(grok.contextReport).not.toBeNull();
++    const fail = t.messages().find((m) => m.participantId === 'grok')!;
++    // Fail the retry: the record describes the failed attempt's send.
++    (t.behaviour.grok as { failTimes?: number }).failTimes = 1;
++    await t.retry(fail.id);
++    const failed = t.messages().find((m) => m.id === fail.id)!;
++    expect(failed.status).toBe('error');
++    expect(failed.contextReport).not.toBeNull();
++    expect(failed.contextReport!.answer).toBe(textFingerprint(failed.content));
++  });
++
++  it('answers from before this version (no record) say "not recorded"; the migration adds the column without touching them', () => {
++    // A database as preview.2 left it: migrations 1 and 2 only, with one answer.
++    const db = openDatabase(':memory:');
++    db.exec('DELETE FROM schema_migrations WHERE version = 3');
++    db.exec('ALTER TABLE messages DROP COLUMN context_report');
++    const convo = createConversation(db);
++    db.prepare(
++      `INSERT INTO messages (id, conversation_id, author_type, participant_id, content, created_at, mode, status, context_message_ids)
++       VALUES ('old-answer', ?, 'model', 'claude', 'An answer from preview.2', '2026-10-08T00:00:00Z', 'independent', 'finished', '["q"]')`,
++    ).run(convo.id);
++    // Opening it with this version applies migration 3 only.
++    expect(migrate(db)).toEqual([3]);
++    expect(MIGRATIONS.at(-1)).toMatchObject({ version: 3 });
++    const old = getMessages(db, convo.id)[0];
++    expect(old.content).toBe('An answer from preview.2');
++    expect(old.contextReport).toBeNull();
++    expect(sentView(old, new Map())).toEqual({ recorded: false, ids: ['q'] });
++  });
++
++  it('a malformed stored record is treated as not recorded, never trusted', () => {
++    const db = openDatabase(':memory:');
++    const convo = createConversation(db);
++    db.prepare(
++      `INSERT INTO messages (id, conversation_id, author_type, participant_id, content, created_at, mode, status, context_report)
++       VALUES ('m', ?, 'model', 'claude', 'x', '2026-10-09T00:00:00Z', 'independent', 'finished', '{"v":1,"items":"nope"}')`,
++    ).run(convo.id);
++    expect(getMessages(db, convo.id)[0].contextReport).toBeNull();
++  });
++});
++
++describe('2. A Chairman Retry keeps the material of its original request', () => {
++  it('three 50,000-character answers summarized; a later round of three 90,000-character answers; retrying the old summary keeps its originals', async () => {
++    const t = table();
++    for (const seat of ['openai', 'claude', 'grok']) t.behaviour[seat].reply = text(50_000, `OLD-${seat.toUpperCase()}`);
++    await t.ask('Q1: the first question');
++    await t.act({ kind: 'synthesize' });
++    const all1 = t.messages();
++    const originals = all1.filter((m) => m.mode === 'independent').map((m) => m.id);
++    const summary = all1.find((m) => m.mode === 'synthesis')!;
++    expect(originals.every((id) => summary.contextMessageIds.includes(id))).toBe(true);
++
++    for (const seat of ['openai', 'claude', 'grok']) t.behaviour[seat].reply = text(90_000, `NEW-${seat.toUpperCase()}`);
++    await t.ask('Q2: a later, larger round');
++    t.behaviour.openai.reply = 'The retried summary.';
++    await t.retry(summary.id);
++
++    const retried = t.messages().find((m) => m.id === summary.id)!;
++    expect(retried.status).toBe('finished');
++    for (const id of originals) expect(retried.contextMessageIds, 'an original answer is still sent').toContain(id);
++    expect(retried.contextReport!.omitted).toEqual([]);
++    const prompt = t.lastPrompt('openai');
++    for (const seat of ['OPENAI', 'CLAUDE', 'GROK']) {
++      expect(prompt).toContain(`OLD-${seat}`);
++      expect(prompt).not.toContain(`NEW-${seat}`); // nothing from the later round
++    }
++    // The same as the first time.
++    expect([...retried.contextMessageIds].sort()).toEqual([...summary.contextMessageIds].sort());
++  });
++
++  it('a Chairman asked with a new round still gets that round (explicit previous-stage references), also on Retry', async () => {
++    const t = table();
++    await t.ask('Q0: an earlier question');
++    await t.askRound('@Claude @Grok @Chairman Q1: what now?');
++    const all = t.messages();
++    const q1 = all.find((m) => m.content.includes('Q1: what now?'))!;
++    const answers = all.filter((m) => m.requestMessageId === q1.id && m.role === 'member').map((m) => m.id);
++    const chair = all.find((m) => m.requestMessageId === q1.id && m.role === 'chairman')!;
++    expect([...chair.contextMessageIds].filter((id) => id !== q1.id).sort()).toEqual([...answers].sort());
++    await t.retry(chair.id);
++    const again = t.messages().find((m) => m.id === chair.id)!;
++    expect([...again.contextMessageIds].filter((id) => id !== q1.id).sort()).toEqual([...answers].sort());
++  });
++});
++
++describe('3. The heading for attached messages is neutral', () => {
++  it('a follow-up prompt says "Referenced messages", not "included in full"', async () => {
++    const t = table();
++    t.behaviour.claude.reply = text(31_000, 'CLAUDE-LONG');
++    await t.ask('Q1: what is the plan?');
++    const claude = t.messages().find((m) => m.participantId === 'claude')!;
++    await t.ask('And the budget?', claude.id);
++    const prompt = t.lastPrompt('claude');
++    expect(prompt).toContain('## Referenced messages\n');
++    expect(prompt).not.toContain('included in full');
++    expect(prompt).toContain('…[truncated 1000 characters]');
++  });
++});
+-- 
+2.43.0
+

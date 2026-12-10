@@ -1,0 +1,148 @@
+From 4f6de82519c9c7bcff1056311a75f35ed074c1fc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 13 Oct 2026 14:25:00 -0700
+Subject: [PATCH] rc.2: an unclosed $$ stays as typed; document corrections
+
+- normalizeMath escapes a lone opening $$ line that has no closing line,
+  so a displayed equation still arriving is shown as typed (not as a
+  half-typeset KaTeX block), and a stray $$ in a finished answer can't turn
+  the rest of the answer into one equation. Tests added.
+- README, RC-SETUP-MAC.md and MANUAL-TEST-CHECKLIST.md corrected after an
+  independent read-through: what "challenge the idea" reads, the coverage
+  text including later messages, the repeat wording, the card's place.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ MANUAL-TEST-CHECKLIST.md   |  4 ++--
+ RC-SETUP-MAC.md            |  4 ++--
+ README.md                  |  6 +++---
+ src/lib/client/mathText.ts | 11 ++++++++++-
+ tests/rendering.test.ts    | 15 +++++++++++++++
+ 5 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/MANUAL-TEST-CHECKLIST.md b/MANUAL-TEST-CHECKLIST.md
+index 8aec699..4ddeaf8 100644
+--- a/MANUAL-TEST-CHECKLIST.md
++++ b/MANUAL-TEST-CHECKLIST.md
+@@ -46,9 +46,9 @@ Under Claude's answer: **Follow up with Claude**, type *Why?*, press **Ask Claud
+ 
+ Before pressing it, read the card **Red Team: audit the answers**.
+ 
+-- [ ] It lists your question and both answers with their full lengths, each **complete**, and says *2 requests. Nothing is cut.*
++- [ ] It lists your question, your follow-up from step 2 and both answers with their full lengths, each **complete**, and says *2 requests. Nothing is cut.*
+ - [ ] **Run Red Team: audit the answers.** Each result is labelled **Red Team audit · complete**, says *Complete: … sent in full*, and checks the answers rather than answering the question again.
+-- [ ] Back on the card: it now says the question *has been audited once before* and that a repeat *is not an independent second opinion*.
++- [ ] Back on the card: it now says the question *has been audited once before*, and that another run *is a repeat, not an independent second opinion*.
+ 
+ ## 6. Synthesize (1 request)
+ 
+diff --git a/RC-SETUP-MAC.md b/RC-SETUP-MAC.md
+index ec844fb..d95c4cf 100644
+--- a/RC-SETUP-MAC.md
++++ b/RC-SETUP-MAC.md
+@@ -2,7 +2,7 @@
+ 
+ This is a **release candidate for controlled testing**, not the installation. It runs **next to** your installed Round Table 1.4.3, in its own folder, on its own address (**http://127.0.0.1:3200**), with a **fresh test data folder** of its own. It is the Concept B layout you approved, as in rc.1, with three fixes from your BTC/SOL paper test and no redesign:
+ 
+-1. **Red Team: audit the answers**, a new full-answer review next to *Red Team: challenge the idea*.
++1. **Red Team: audit the answers**, a new full-answer review in *Combine & challenge*, separate from *Red Team: challenge the idea*.
+ 2. **Readable equations** in answers, instead of `\times`, `\mathbf{}` and `$$`.
+ 3. **Approximation tildes** (`~$3.157bn`) are shown as typed instead of crossing text out.
+ 
+@@ -88,7 +88,7 @@ Click the **gear** (Settings), section **Your subscriptions**:
+ 
+ ## 5. One check for each fix
+ 
+-1. **Red Team: audit the answers covers whole answers.** Open your BTC/SOL question (copied from rc.1), or any question with long answers from two models, then **Combine & challenge** → the card **Red Team: audit the answers**. Before you press anything, it lists your question and each answer with its full length, every one marked **complete**, and says *2 requests. Nothing is cut.* Looking sends nothing. To try it, press **Run Red Team: audit the answers** (2 requests on your plans): each result is labelled **Red Team audit · complete** and says *Complete: the question and all 2 answers were sent in full*.
++1. **Red Team: audit the answers covers whole answers.** Open your BTC/SOL question (copied from rc.1), or any question with long answers from two models, then **Combine & challenge** → the card **Red Team: audit the answers**. Before you press anything, it lists your question (and any later messages you wrote on it) and each answer with its full length, every one marked **complete**, and says *2 requests. Nothing is cut.* Looking sends nothing. To try it, press **Run Red Team: audit the answers** (2 requests on your plans): each result is labelled **Red Team audit · complete** and says *Complete: the question and all 2 answers … were sent in full*.
+ 2. **Equations are readable.** In the **Answers** tab of the same question, formulas show as typeset math (fractions, × signs, bold), with no `\times`, `\mathbf{}` or `$$` left visible.
+ 3. **Approximation tildes are not crossed out.** In the same answers, amounts such as **~$3.157bn** and **~$628M** keep their tilde and are not struck through.
+ 
+diff --git a/README.md b/README.md
+index 90d8ce6..0a36eb8 100644
+--- a/README.md
++++ b/README.md
+@@ -10,14 +10,14 @@ It is a single-user, local app for your Mac: Next.js + SQLite, nothing in the cl
+ 
+ **Still a release candidate, run as a separate test copy** ([RC-SETUP-MAC.md](RC-SETUP-MAC.md)). It is rc.1 with three focused fixes from a real BTC/SOL paper test, and no redesign:
+ 
+-- **Red Team: audit the answers** is a new full-answer review. *Red Team: challenge the idea* (the former *Red Team*) is unchanged; it reads the question and recent messages cut to about 3,000 characters each, which can't support a line-by-line audit of an 11,400- or 22,864-character answer. The audit sends each reviewer:
++- **Red Team: audit the answers** is a new full-answer review. *Red Team: challenge the idea* (the former *Red Team*) is unchanged: it reads the recent messages cut to about 3,000 characters each, which can't support a line-by-line audit of an 11,400- or 22,864-character answer. The audit sends each reviewer:
+   - the complete question, with what you supplied in it;
+   - your own later messages on that question;
+   - every complete original answer to that question;
+-  - earlier critiques and Red Team results only if you tick them, each labelled.
++  - earlier critiques, Red Team results and Chairman reviews only if you tick them, each labelled.
+ 
+   Nothing from other questions is sent. The card shows the request count and exactly what each request carries before you send. One request carries up to 200,000 characters; above that, a complete audit is refused before sending, and you choose between one complete answer per request and a partial audit that is cut to fit and labelled partial. Results say *complete* or *partial* from what was recorded when they were sent. A repeat says it is not an independent second opinion, and including earlier critiques says the audit is not independent of them.
+-- **Equations are typeset** (KaTeX) instead of showing `\times`, `\mathbf{}` or `$$`. This covers `$$…$$`, `\[…\]`, `\(…\)`, clearly-TeX `$…$`, answers still arriving and answers saved before. Amounts of money are never treated as math, code is left alone, raw HTML is still not rendered, and KaTeX runs in its safe mode. The stored text and **Copy** are unchanged.
++- **Equations are typeset** (KaTeX) instead of showing `\times`, `\mathbf{}` or `$$`. This covers `$$…$$`, `\[…\]`, `\(…\)`, clearly-TeX `$…$`, answers still arriving (an unfinished equation is shown as typed until it is complete) and answers saved before. Amounts of money are never treated as math, code is left alone, raw HTML is still not rendered, and KaTeX runs in its safe mode. The stored text and **Copy** are unchanged.
+ - **A single tilde means "about"**: `~$3.157bn` and `~$628M` are shown as typed. Only `~~double tildes~~` strike through.
+ 
+ New dependencies: `remark-math`, `rehype-katex` and `katex`, pinned to 0.18.9 for everything that uses it. What was tested and what wasn't: [VERIFICATION-1.5.0-rc.2.md](VERIFICATION-1.5.0-rc.2.md).
+diff --git a/src/lib/client/mathText.ts b/src/lib/client/mathText.ts
+index e0b97e2..bb9e02a 100644
+--- a/src/lib/client/mathText.ts
++++ b/src/lib/client/mathText.ts
+@@ -19,7 +19,9 @@
+  * Code is never touched: fenced blocks (``` or ~~~), indented code blocks,
+  * inline code spans, and existing `$$…$$` math are copied as they are. An
+  * opening delimiter without its closing one (for example while an answer is
+- * still arriving) is left as typed. Pure, so it is tested directly.
++ * still arriving) is left as typed; a lone opening `$$` line is escaped so
++ * the rest of the answer doesn't become one unfinished equation. Pure, so it
++ * is tested directly.
+  */
+ 
+ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+@@ -100,6 +102,13 @@ export function normalizeMath(text: string): string {
+           continue;
+         }
+       }
++      if (opener === '$$') {
++        // No closing $$ (yet): show it as typed, instead of letting the rest of the answer become one
++        // broken equation. Once the closing line arrives, the equation is typeset.
++        out.push(line.replace('$$', '\\$\\$'));
++        prevBlank = false;
++        continue;
++      }
+     }
+ 
+     out.push(inlineMath(line));
+diff --git a/tests/rendering.test.ts b/tests/rendering.test.ts
+index 0086a81..397216e 100644
+--- a/tests/rendering.test.ts
++++ b/tests/rendering.test.ts
+@@ -207,6 +207,20 @@ describe('answers still arriving (streaming)', () => {
+     expect(html('The notional is \\(N = 2 \\times 1.5\\) bn', true)).toContain('class="katex"');
+   });
+ 
++  it('an unfinished displayed equation is shown as typed until its closing $$ arrives', () => {
++    const partial = html('Before.\n\n$$\nR = 1 - \\frac{1}{', true);
++    expect(partial).not.toContain('katex');
++    expect(visible(partial)).toBe('Before. $$ R = 1 - \\frac{1}{');
++    expect(html('Before.\n\n$$\nR = 1 - \\frac{1}{2}\n$$', true)).toContain('class="katex-display"');
++  });
++
++  it('a stray $$ in a finished answer does not turn the rest of the answer into an equation', () => {
++    const h = html('Cost estimate:\n\n$$\n\nNext paragraph, at ~$5.\n\n- a list item');
++    expect(h).not.toContain('katex');
++    expect(h).toContain('<li>a list item</li>');
++    expect(visible(h)).toContain('Next paragraph, at ~$5.');
++  });
++
+   it('the finished answer has all three equations typeset', () => {
+     const h = html(FULL);
+     expect(count(h, 'class="katex"')).toBe(3);
+@@ -245,6 +259,7 @@ describe('normalizeMath: only the delimiters change, nothing else', () => {
+     ['Streaming \\( x = ', 'Streaming \\( x = '],
+     ['\\[ x = 1', '\\[ x = 1'],
+     ['- item with \\(a^2\\)\n  - nested $$b$$', '- item with $$a^2$$\n  - nested $$b$$'],
++    ['$$\nx = 1', '\\$\\$\nx = 1'],
+   ];
+   for (const [input, expected] of CASES) it(JSON.stringify(input), () => expect(normalizeMath(input)).toBe(expected));
+ });
+-- 
+2.43.0
+

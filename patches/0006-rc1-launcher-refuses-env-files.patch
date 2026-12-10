@@ -1,0 +1,118 @@
+From 8694e340e1e35a892a24d802431fb30a5bd65a91 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 9 Oct 2026 14:59:39 -0700
+Subject: [PATCH] 1.5.0-rc.1: the test-copy launcher refuses to start with a
+ .env file
+
+Next.js loads .env* files from the folder after the launcher has cleaned
+the environment, so a .env.local copied in (for example from Round Table
+1.2) could switch on simulated mode, point at another data folder or add
+API keys. `npm run rc` now stops with an explanation while any .env* file
+other than the shipped .env.example is present. Tested in
+rc-candidate.test.ts. Found by an independent read-through of the
+verification report.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ scripts/rc-env.mjs         | 15 +++++++++++++++
+ scripts/rc.mjs             |  7 ++++++-
+ tests/rc-candidate.test.ts | 17 ++++++++++++++++-
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/scripts/rc-env.mjs b/scripts/rc-env.mjs
+index 83d18cb..336bcf6 100644
+--- a/scripts/rc-env.mjs
++++ b/scripts/rc-env.mjs
+@@ -12,6 +12,7 @@
+  *   - starts with no paid API keys from the environment, so no request can
+  *     be billed to an API key unless one is typed into this copy's Settings.
+  */
++import fs from 'node:fs';
+ import path from 'node:path';
+ 
+ export const RC_PORT = 3200;
+@@ -53,3 +54,17 @@ export function rcPort(args) {
+   const n = i >= 0 ? Number(args[i + 1]) : NaN;
+   return Number.isInteger(n) && n > 0 && n < 65536 ? n : RC_PORT;
+ }
++
++/**
++ * `.env` files in the folder that Next.js would load into the test copy after
++ * the launcher has cleaned the environment (every `.env*` file except the
++ * shipped `.env.example`). One copied from another Round Table could switch on
++ * simulated mode, point at another data folder or add API keys, so the
++ * launcher refuses to start while any is present.
++ */
++export function envFilesIn(root) {
++  return fs
++    .readdirSync(root)
++    .filter((f) => f.startsWith('.env') && f !== '.env.example')
++    .sort();
++}
+diff --git a/scripts/rc.mjs b/scripts/rc.mjs
+index f9218c4..178b84a 100644
+--- a/scripts/rc.mjs
++++ b/scripts/rc.mjs
+@@ -17,7 +17,7 @@ import { createRequire } from 'node:module';
+ import net from 'node:net';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+-import { DEMO, INSTALLED, rcEnvironment, rcPort } from './rc-env.mjs';
++import { DEMO, INSTALLED, envFilesIn, rcEnvironment, rcPort } from './rc-env.mjs';
+ 
+ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+ const require = createRequire(import.meta.url);
+@@ -39,6 +39,11 @@ async function main() {
+     say(`Port ${port} is kept for ${port === INSTALLED.port ? 'your installed Round Table' : 'the simulated demo'}. Choose another one, e.g.  npm run rc -- --port 3300`);
+     process.exit(1);
+   }
++  const envFiles = envFilesIn(ROOT);
++  if (envFiles.length) {
++    say(`This folder contains ${envFiles.join(', ')}. The test copy doesn't start with ${envFiles.length === 1 ? 'it' : 'them'}: Next.js would load ${envFiles.length === 1 ? 'it' : 'them'}, which could switch on simulated mode, point at another data folder or add API keys. Move ${envFiles.length === 1 ? 'it' : 'them'} out of this folder, then run npm run rc again.`);
++    process.exit(1);
++  }
+   if (!fs.existsSync(path.join(ROOT, '.next', 'BUILD_ID'))) {
+     say('No production build yet: running "npm run build" first (about a minute)…');
+     const r = spawnSync(process.execPath, [require.resolve('next/dist/bin/next'), 'build'], { cwd: ROOT, stdio: 'inherit' });
+diff --git a/tests/rc-candidate.test.ts b/tests/rc-candidate.test.ts
+index 326b2f7..a5f114b 100644
+--- a/tests/rc-candidate.test.ts
++++ b/tests/rc-candidate.test.ts
+@@ -10,10 +10,11 @@
+  * No server is started and nothing is sent.
+  */
+ import fs from 'node:fs';
++import os from 'node:os';
+ import path from 'node:path';
+ import { describe, expect, it } from 'vitest';
+ // @ts-expect-error -- plain JavaScript launcher module, checked here as it is shipped
+-import { DEMO, INSTALLED, RC_DATA_FOLDER, RC_PORT, rcEnvironment, rcPort } from '../scripts/rc-env.mjs';
++import { DEMO, envFilesIn, INSTALLED, RC_DATA_FOLDER, RC_PORT, rcEnvironment, rcPort } from '../scripts/rc-env.mjs';
+ import { NO_LIVE_ACCESS } from '../src/lib/client/scope';
+ import { ChatGPTPlanProvider } from '../src/lib/connections/chatgpt';
+ import { DEFAULT_SETTINGS, normalizeSettings } from '../src/lib/council/defaults';
+@@ -77,6 +78,20 @@ describe('1. the test copy runs real connections, apart from the installed app a
+     expect(read('.gitignore')).toMatch(/^test-data\/$/m);
+   });
+ 
++  it('refuses to start with a .env file in the folder, which Next.js would load after the environment was cleaned', () => {
++    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-rc-env-'));
++    try {
++      fs.writeFileSync(path.join(dir, '.env.example'), 'OPENAI_API_KEY=\n');
++      expect(envFilesIn(dir)).toEqual([]); // the shipped example is not loaded by Next.js
++      for (const f of ['.env.local', '.env', '.env.production']) fs.writeFileSync(path.join(dir, f), 'ROUND_TABLE_MOCK=1\n');
++      expect(envFilesIn(dir)).toEqual(['.env', '.env.local', '.env.production']);
++    } finally {
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++    expect(envFilesIn(ROOT)).toEqual([]); // nothing of the kind ships
++    expect(read('scripts/rc.mjs')).toMatch(/const envFiles = envFilesIn\(ROOT\);\n  if \(envFiles\.length\) \{/);
++  });
++
+   it('the demo stays simulated, in .demo-data on port 3100, and the test copy is a separate command', () => {
+     const demo = read('scripts/demo.mjs');
+     expect(demo).toMatch(/ROUND_TABLE_MOCK: '1'/);
+-- 
+2.43.0
+

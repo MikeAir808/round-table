@@ -1,0 +1,37 @@
+# dependencies
+node_modules/
+
+# build output
+.next/
+out/
+build/
+dist/
+next-env.d.ts
+*.tsbuildinfo
+
+# secrets & local settings
+.env
+.env.*
+!.env.example
+
+# local app data (conversations, sign-in tokens, saved keys)
+data/*
+!data/.gitkeep
+.demo-data/
+test-data/
+credentials/
+secrets.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+
+# logs
+logs/
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,889 @@
+From 57c002c2d50cc30283c21343f2efb6f05cf0faff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 9 Oct 2026 14:26:49 -0700
+Subject: [PATCH] 1.5.0-rc.1: test-copy launcher, no-web-search note, plan
+ checks
+
+For controlled real-model testing next to an installed Round Table. Concept B
+and the preview.3 fixes are unchanged; no layout redesign.
+
+- `npm run rc` (scripts/rc.mjs, rc-env.mjs): normal mode, never simulated;
+  its own fresh data folder (test-data inside the folder) and port (3200);
+  ROUND_TABLE_* settings other than the claude/grok program locations and
+  OPENAI_/ANTHROPIC_/XAI_ variables are left out of its environment, so it
+  can't read another data folder, run simulated, or bill an API key from the
+  environment. Ports 3000 (installed app) and 3100 (demo) are refused. The
+  simulated demo (`npm run demo`, .demo-data, 3100) is unchanged.
+- Ask form: one sentence saying Round Table gives the models no web search,
+  links or live charts. No tools are enabled anywhere.
+- Tests: rc-candidate.test.ts (launcher environment and separation from the
+  demo, no tools in any provider's request, the note, Gemini/DeepSeek absent
+  and refused); connection-cli now also checks --disallowedTools mcp__*.
+- b-plans.e2e.mjs: normal mode in a real browser against the existing
+  stand-ins (local OpenAI sign-in/Responses server, stand-in `claude`):
+  ChatGPT sign-in, answers, follow-up, Debate, Synthesize, Consensus,
+  Red Team, Final Verdict, Stop, Retry, and a plan limit with a dummy API
+  key saved (never used). The harness accepts stand-ins only from a
+  temporary folder or 127.0.0.1; fake-claude reads FAKE_CLAUDE_MODE_FILE.
+- Version 1.5.0-rc.1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FwjXYPaAaEeGJe9W2Ayhn6
+---
+ .gitignore                        |   3 +
+ package-lock.json                 |   4 +-
+ package.json                      |   5 +-
+ scripts/rc-env.mjs                |  55 ++++++
+ scripts/rc.mjs                    | 103 ++++++++++
+ src/app/globals.css               |   1 +
+ src/components/b/AskForm.tsx      |   3 +-
+ src/lib/client/scope.ts           |   8 +
+ src/lib/connections/grok-build.ts |   2 +-
+ tests/connection-cli.test.ts      |   1 +
+ tests/e2e/b-plans.e2e.mjs         | 302 ++++++++++++++++++++++++++++++
+ tests/e2e/harness.mjs             |  25 ++-
+ tests/fixtures/fake-claude.mjs    |   4 +-
+ tests/rc-candidate.test.ts        | 153 +++++++++++++++
+ 14 files changed, 661 insertions(+), 8 deletions(-)
+ create mode 100644 scripts/rc-env.mjs
+ create mode 100644 scripts/rc.mjs
+ create mode 100644 tests/e2e/b-plans.e2e.mjs
+ create mode 100644 tests/rc-candidate.test.ts
+
+diff --git a/.gitignore b/.gitignore
+index 5eeb108..2eeccdf 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -16,3 +16,6 @@ npm-debug.log*
+ 
+ # simulated demo data (npm run demo)
+ .demo-data/
++
++# release-candidate test copy data (npm run rc)
++test-data/
+diff --git a/package-lock.json b/package-lock.json
+index 826f4c6..380be4b 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "round-table",
+-  "version": "1.5.0-preview.3",
++  "version": "1.5.0-rc.1",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "round-table",
+-      "version": "1.5.0-preview.3",
++      "version": "1.5.0-rc.1",
+       "dependencies": {
+         "lucide-react": "^1.48.0",
+         "next": "^16.3.8",
+diff --git a/package.json b/package.json
+index af09ab7..e18ef0d 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "round-table",
+-  "version": "1.5.0-preview.3",
++  "version": "1.5.0-rc.1",
+   "private": true,
+   "description": "A multi-model AI council — convene OpenAI, Claude and Grok in one shared room.",
+   "engines": {
+@@ -12,12 +12,13 @@
+     "demo": "node scripts/demo.mjs",
+     "demo:not-connected": "node scripts/demo.mjs --not-connected",
+     "demo:reset": "node scripts/demo.mjs --reset",
++    "rc": "node scripts/rc.mjs",
+     "build": "next build",
+     "start": "next start -H 127.0.0.1",
+     "typecheck": "tsc --noEmit",
+     "test": "vitest run",
+     "test:watch": "vitest",
+-    "test:e2e": "node --test --test-concurrency=1 tests/e2e/b-navigation.e2e.mjs tests/e2e/b-selection-routing.e2e.mjs tests/e2e/b-billing-stop.e2e.mjs tests/e2e/b-keyboard.e2e.mjs tests/e2e/b-layout.e2e.mjs tests/e2e/b-settings.e2e.mjs tests/e2e/b-details.e2e.mjs",
++    "test:e2e": "node --test --test-concurrency=1 tests/e2e/b-navigation.e2e.mjs tests/e2e/b-selection-routing.e2e.mjs tests/e2e/b-billing-stop.e2e.mjs tests/e2e/b-keyboard.e2e.mjs tests/e2e/b-layout.e2e.mjs tests/e2e/b-settings.e2e.mjs tests/e2e/b-details.e2e.mjs tests/e2e/b-plans.e2e.mjs",
+     "db:migrate": "tsx scripts/migrate.ts",
+     "build:webpack": "next build --webpack"
+   },
+diff --git a/scripts/rc-env.mjs b/scripts/rc-env.mjs
+new file mode 100644
+index 0000000..83d18cb
+--- /dev/null
++++ b/scripts/rc-env.mjs
+@@ -0,0 +1,55 @@
++/**
++ * How the release-candidate test copy is started (`npm run rc`), kept apart
++ * from the launcher so the test suite can check it without starting anything.
++ *
++ * The test copy:
++ *   - runs in normal mode: real ChatGPT-plan and Claude-plan connections, the
++ *     same code paths as an installed Round Table (never simulated);
++ *   - keeps all its data in its own fresh folder, `test-data` inside this
++ *     folder, never in an installed Round Table's `data` folder;
++ *   - uses its own port (3200), apart from an installed Round Table (3000)
++ *     and the simulated demo (3100);
++ *   - starts with no paid API keys from the environment, so no request can
++ *     be billed to an API key unless one is typed into this copy's Settings.
++ */
++import path from 'node:path';
++
++export const RC_PORT = 3200;
++export const RC_DATA_FOLDER = 'test-data';
++/** For comparison (and the tests): an installed Round Table and the simulated demo. */
++export const INSTALLED = { port: 3000, dataFolder: 'data' };
++export const DEMO = { port: 3100, dataFolder: '.demo-data' };
++
++/** Settings a person may legitimately have on their Mac, kept: where their own `claude` / `grok` programs are. */
++const KEEP = new Set(['ROUND_TABLE_CLAUDE_PATH', 'ROUND_TABLE_GROK_PATH']);
++/** Paid API keys and provider switches: removed, so this copy can't bill an API key it finds in the environment. */
++const PROVIDER_PREFIXES = ['OPENAI_', 'ANTHROPIC_', 'XAI_'];
++
++/**
++ * The environment for the test copy, built from the current one.
++ * Every other ROUND_TABLE_* setting is removed: simulated mode and its options,
++ * another data folder or database file, and the test-only endpoint overrides.
++ */
++export function rcEnvironment(current, root) {
++  const env = { ...current };
++  const removed = [];
++  for (const k of Object.keys(env)) {
++    const roundTable = k.startsWith('ROUND_TABLE_') && !KEEP.has(k);
++    const provider = PROVIDER_PREFIXES.some((p) => k.startsWith(p));
++    if (roundTable || provider) {
++      removed.push(k);
++      delete env[k];
++    }
++  }
++  const dataDir = path.join(root, RC_DATA_FOLDER);
++  env.ROUND_TABLE_DATA_DIR = dataDir;
++  env.NODE_ENV = 'production';
++  return { env, dataDir, removed: removed.sort() };
++}
++
++/** `--port N` from the command line, or the test copy's own port. */
++export function rcPort(args) {
++  const i = args.indexOf('--port');
++  const n = i >= 0 ? Number(args[i + 1]) : NaN;
++  return Number.isInteger(n) && n > 0 && n < 65536 ? n : RC_PORT;
++}
+diff --git a/scripts/rc.mjs b/scripts/rc.mjs
+new file mode 100644
+index 0000000..f9218c4
+--- /dev/null
++++ b/scripts/rc.mjs
+@@ -0,0 +1,103 @@
++#!/usr/bin/env node
++/**
++ * Round Table release candidate: a test copy for controlled testing with real
++ * models, next to an installed Round Table.
++ *
++ *   npm run rc                    start on http://127.0.0.1:3200
++ *   npm run rc -- --port 3300     another port
++ *
++ * Normal mode (not simulated): questions go to your ChatGPT plan and your
++ * Claude plan once they are connected in this copy's Settings. Its data
++ * (conversations, settings, this copy's ChatGPT sign-in) stays in `test-data`
++ * inside this folder. See RC-SETUP-MAC.md. Press Ctrl+C to stop it.
++ */
++import { spawn, spawnSync } from 'node:child_process';
++import fs from 'node:fs';
++import { createRequire } from 'node:module';
++import net from 'node:net';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { DEMO, INSTALLED, rcEnvironment, rcPort } from './rc-env.mjs';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const require = createRequire(import.meta.url);
++const say = (s) => process.stdout.write(`${s}\n`);
++const args = process.argv.slice(2);
++const port = rcPort(args);
++const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
++
++function portFree(p) {
++  return new Promise((resolve) => {
++    const s = net.createServer();
++    s.once('error', () => resolve(false));
++    s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
++  });
++}
++
++async function main() {
++  if (port === INSTALLED.port || port === DEMO.port) {
++    say(`Port ${port} is kept for ${port === INSTALLED.port ? 'your installed Round Table' : 'the simulated demo'}. Choose another one, e.g.  npm run rc -- --port 3300`);
++    process.exit(1);
++  }
++  if (!fs.existsSync(path.join(ROOT, '.next', 'BUILD_ID'))) {
++    say('No production build yet: running "npm run build" first (about a minute)…');
++    const r = spawnSync(process.execPath, [require.resolve('next/dist/bin/next'), 'build'], { cwd: ROOT, stdio: 'inherit' });
++    if (r.status !== 0) process.exit(r.status ?? 1);
++  }
++  if (!(await portFree(port))) {
++    say(`Port ${port} is already in use (is the test copy already running in another window?). Or choose another port: npm run rc -- --port ${port + 100}`);
++    process.exit(1);
++  }
++
++  const { env, dataDir, removed } = rcEnvironment(process.env, ROOT);
++  const fresh = !fs.existsSync(path.join(dataDir, 'round-table.db'));
++  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
++
++  const child = spawn(process.execPath, [require.resolve('next/dist/bin/next'), 'start', '-H', '127.0.0.1', '-p', String(port)], {
++    cwd: ROOT,
++    env,
++    stdio: ['ignore', 'pipe', 'pipe'],
++  });
++  let log = '';
++  let ready = false;
++  const onOutput = (d) => {
++    if (ready) process.stdout.write(d);
++    else log += d;
++  };
++  child.stdout.on('data', onOutput);
++  child.stderr.on('data', onOutput);
++  const stop = () => child.kill('SIGTERM');
++  process.on('SIGINT', stop);
++  process.on('SIGTERM', stop);
++  child.on('exit', (code) => process.exit(code ?? 0));
++
++  const base = `http://127.0.0.1:${port}`;
++  const deadline = Date.now() + 60_000;
++  for (;;) {
++    try {
++      if ((await fetch(base)).ok) break;
++    } catch {
++      /* not up yet */
++    }
++    if (Date.now() > deadline) {
++      say(`Round Table did not start:\n${log}`);
++      stop();
++      return;
++    }
++    await new Promise((r) => setTimeout(r, 300));
++  }
++  ready = true;
++
++  say('');
++  say(`Round Table ${version} (test copy, real models) is running at ${base}`);
++  say(`Test data folder: ${dataDir}${fresh ? ' (new and empty)' : ''}`);
++  say('Not simulated: once ChatGPT and Claude are connected in Settings, questions go to your plans.');
++  say('API keys set in this Mac\'s environment are left out of this copy.');
++  if (removed.length) say(`Left out of this copy's environment: ${removed.join(', ')}`);
++  say('Your installed Round Table (http://127.0.0.1:3000) and its data are not used. Press Ctrl+C to stop.');
++}
++
++main().catch((e) => {
++  say(String(e?.stack ?? e));
++  process.exit(1);
++});
+diff --git a/src/app/globals.css b/src/app/globals.css
+index a6edfdd..ae333fc 100644
+--- a/src/app/globals.css
++++ b/src/app/globals.css
+@@ -361,6 +361,7 @@ body {
+ .b-qfield:focus-visible { outline: none; border-color: rgb(220 191 125 / 0.7); box-shadow: 0 0 0 3px rgb(220 191 125 / 0.15); }
+ .b-where { margin-top: 8px; font-size: 14px; color: var(--color-muted); display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+ .b-where b { color: var(--color-ink-soft); }
++.b-nolive { flex-basis: 100%; }
+ .b-sec-h { display: flex; align-items: center; gap: 14px; margin: 22px 0 10px; flex-wrap: wrap; }
+ .b-sec-h h2 { font-size: 16px; }
+ .b-seg { display: inline-flex; padding: 3px; border-radius: 12px; background: #0c0d10; border: 1px solid var(--color-line-strong); }
+diff --git a/src/components/b/AskForm.tsx b/src/components/b/AskForm.tsx
+index ddd44a6..188fc18 100644
+--- a/src/components/b/AskForm.tsx
++++ b/src/components/b/AskForm.tsx
+@@ -12,7 +12,7 @@ import { useId, useMemo, useRef, type KeyboardEvent } from 'react';
+ import { paidWarning, seatBilling } from '@/lib/client/billing';
+ import { seatLabel } from '@/lib/client/labels';
+ import { pickEveryone, pickerView, pickSelected, selectionForPlan, toggleChairman, toggleModel } from '@/lib/client/picker';
+-import { TOOL_SCOPE } from '@/lib/client/scope';
++import { NO_LIVE_ACCESS, TOOL_SCOPE } from '@/lib/client/scope';
+ import { chairmanProblem, enabledParticipants, getChairman, getParticipant } from '@/lib/council/defaults';
+ import { BUSY_REASON } from '@/lib/orchestration/action-info';
+ import { NEARBY_CHARS, NEARBY_WINDOW } from '@/lib/orchestration/context';
+@@ -167,6 +167,7 @@ export function AskForm({
+           ) : (
+             <span>Starts a new conversation. {TOOL_SCOPE.ask.uses}</span>
+           )}
++          <span className="b-nolive">{NO_LIVE_ACCESS}</span>
+         </div>
+ 
+         <div className="b-sec-h">
+diff --git a/src/lib/client/scope.ts b/src/lib/client/scope.ts
+index 55c20c4..5346e82 100644
+--- a/src/lib/client/scope.ts
++++ b/src/lib/client/scope.ts
+@@ -46,6 +46,14 @@ const recent = `the ${NEARBY_WINDOW} most recent messages of this conversation,
+ const capped = `up to ${n(REFERENCE_CHARS)} characters each; longer ones are cut`;
+ const budget = `The Chairman reads from the question onward, newest first, up to about ${n(CHAIRMAN_BUDGET_CHARS)} characters in all. If there is more, the oldest messages after the question are left out; the question itself is always kept.`;
+ 
++/**
++ * What no request in Round Table can do, said once in the ask form: models are
++ * given no tools (no web search, no browsing, no files), so they can only
++ * answer from what they already know and the text in the conversation.
++ */
++export const NO_LIVE_ACCESS =
++  'No live web search: Round Table gives the models no access to the web, links or live charts. They answer from their own knowledge and what you write or paste here.';
++
+ export const TOOL_SCOPE: Record<ScopeKey, ToolScope> = {
+   synthesize: {
+     uses: 'Uses both: the original answers and your follow-ups.',
+diff --git a/src/lib/connections/grok-build.ts b/src/lib/connections/grok-build.ts
+index 08889e8..2ef3850 100644
+--- a/src/lib/connections/grok-build.ts
++++ b/src/lib/connections/grok-build.ts
+@@ -191,7 +191,7 @@ const CLIENT_INIT = {
+   protocolVersion: 1,
+   // No file system or terminal access is offered to the agent.
+   clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+-  clientInfo: { name: 'round-table', version: '1.5.0-preview.3' },
++  clientInfo: { name: 'round-table', version: '1.5.0-rc.1' },
+ };
+ 
+ /** Start Grok Build and sign in with the saved Grok login only (never an API key). */
+diff --git a/tests/connection-cli.test.ts b/tests/connection-cli.test.ts
+index 48d27c2..6104ab3 100644
+--- a/tests/connection-cli.test.ts
++++ b/tests/connection-cli.test.ts
+@@ -182,6 +182,7 @@ describe('Claude plan through Claude Code (simulated `claude`)', () => {
+     expect(run.args[0]).toBe('-p');
+     expect(flag('--output-format')).toBe('stream-json');
+     expect(flag('--tools')).toBe('');
++    expect(flag('--disallowedTools')).toBe('mcp__*'); // and no MCP tools either: no web search, no files
+     expect(flag('--setting-sources')).toBe('project');
+     expect(flag('--model')).toBe('sonnet');
+     expect(flag('--effort')).toBe('high');
+diff --git a/tests/e2e/b-plans.e2e.mjs b/tests/e2e/b-plans.e2e.mjs
+new file mode 100644
+index 0000000..cafe724
+--- /dev/null
++++ b/tests/e2e/b-plans.e2e.mjs
+@@ -0,0 +1,302 @@
++/**
++ * 1.5.0 release candidate, normal mode (NOT simulated), against stand-ins.
++ *
++ * SIMULATED CHECK, not a real-account test. Round Table runs exactly as the
++ * test copy does (`npm run rc`: production build, normal mode, a fresh data
++ * folder), but its two plan connections are pointed at stand-ins on this
++ * computer:
++ *   - ChatGPT plan: tests/fixtures/fake-openai.ts, a local server that follows
++ *     OpenAI's documented "Sign in with ChatGPT" flow and Responses API;
++ *   - Claude plan: tests/fixtures/fake-claude.mjs, a stand-in `claude` program
++ *     that answers like Claude Code's documented `claude -p` stream, already
++ *     signed in to a Max plan (as Claude Code is on a Mac that uses it).
++ * A dummy OpenAI API key is saved and the paid endpoints point at the same
++ * stand-ins, so any paid request would be seen. Nothing leaves this computer.
++ *
++ * Passing shows Round Table's normal mode drives the plan connections the
++ * documented way through Concept B: sign-in, independent answers,
++ * follow-ups, Debate, Synthesize, Consensus, Red Team, Final Verdict, Stop and
++ * Retry, with no paid fallback and no tools. It does not show that a real
++ * ChatGPT or Claude account works.
++ */
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { after, before, describe, test } from 'node:test';
++import { fileURLToPath } from 'node:url';
++import { tsImport } from 'tsx/esm/api';
++import { apiMessages, askBox, askButton, askSummary, tile, waitIdle } from './b-helpers.mjs';
++import { launchBrowser, startServer, stopAll } from './harness.mjs';
++
++const HERE = path.dirname(fileURLToPath(import.meta.url));
++const { startFakeOpenAI } = await tsImport('../fixtures/fake-openai.ts', import.meta.url);
++
++const DESKTOP = { viewport: { width: 1440, height: 900 } };
++const DUMMY_KEY = 'sk-test-dummy-never-used-0000';
++let browser;
++let base;
++let fake;
++let work;
++let modeFile;
++let logFile;
++let page;
++let conversation;
++
++const calls = () =>
++  fs.existsSync(logFile)
++    ? fs
++        .readFileSync(logFile, 'utf8')
++        .split('\n')
++        .filter(Boolean)
++        .map((l) => JSON.parse(l))
++    : [];
++const claudeRuns = () => calls().filter((c) => c.tool === 'claude' && c.args[0] === '-p');
++const chatgptRuns = () => fake.seen.responses;
++const flag = (run, name) => run.args[run.args.indexOf(name) + 1];
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const alive = (pid) => {
++  try {
++    process.kill(pid, 0);
++    return true;
++  } catch {
++    return false;
++  }
++};
++
++/** Nothing was ever sent with the paid key, every ChatGPT request used this copy's plan sign-in, and no request carried tools. */
++function noPaidNoTools() {
++  for (const r of chatgptRuns()) {
++    assert.match(r.auth ?? '', /^Bearer fake-access-/, 'a ChatGPT request used the plan sign-in');
++    assert.doesNotMatch(r.auth ?? '', /sk-/, 'no request used the API key');
++    assert.equal(r.body.store, false);
++    assert.equal('tools' in r.body || 'tool_choice' in r.body, false, 'no tools were offered');
++  }
++  for (const run of claudeRuns()) {
++    assert.equal(flag(run, '--tools'), '', 'Claude Code ran with no tools');
++    assert.equal(flag(run, '--disallowedTools'), 'mcp__*');
++    assert.deepEqual(run.visible, [], 'Claude Code saw no API keys');
++  }
++}
++
++/** A new question in this conversation, asked of the named models only (Choose models). */
++async function pick(p, names) {
++  await p.getByRole('button', { name: 'New question' }).click();
++  await askBox(p).waitFor();
++  await p.getByRole('radio', { name: 'Choose models' }).click();
++  for (const n of ['ChatGPT', 'Claude']) {
++    const on = (await tile(p, n).getAttribute('aria-checked')) === 'true';
++    if (on !== names.includes(n)) await tile(p, n).click();
++  }
++}
++
++async function answersOf(id) {
++  return (await apiMessages(base, id)).filter((m) => m.authorType === 'model');
++}
++
++before(async () => {
++  fake = await startFakeOpenAI();
++  work = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-plans-'));
++  const bin = path.join(work, 'bin');
++  fs.mkdirSync(bin);
++  fs.copyFileSync(path.join(HERE, '..', 'fixtures', 'fake-claude.mjs'), path.join(bin, 'claude'));
++  fs.chmodSync(path.join(bin, 'claude'), 0o755);
++  modeFile = path.join(work, 'claude-mode');
++  logFile = path.join(work, 'calls.jsonl');
++  base = await startServer({
++    mock: false,
++    env: { FAKE_CLAUDE_AUTH: 'max', FAKE_LOG: logFile, FAKE_CLAUDE_MODE_FILE: modeFile },
++    standIns: {
++      ROUND_TABLE_CLAUDE_PATH: path.join(bin, 'claude'),
++      ROUND_TABLE_CHATGPT_AUTH_BASE: fake.base,
++      ROUND_TABLE_CHATGPT_API_BASE: `${fake.base}/v1`,
++      // Paid endpoints: the same stand-in (OpenAI) or a closed port, so a paid request could never leave this computer.
++      ROUND_TABLE_OPENAI_BASE_URL: `${fake.base}/v1`,
++      ROUND_TABLE_ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
++      ROUND_TABLE_XAI_BASE_URL: 'http://127.0.0.1:9/v1',
++    },
++  });
++  const headers = { 'content-type': 'application/json', origin: base.replace(/\/$/, '') };
++  const key = await fetch(`${base}api/settings/keys`, { method: 'PUT', headers, body: JSON.stringify({ providerId: 'openai', key: DUMMY_KEY }) });
++  assert.equal(key.status, 200, 'the dummy key was saved');
++  browser = await launchBrowser();
++  page = await browser.newPage(DESKTOP);
++});
++
++after(async () => {
++  await browser?.close();
++  await stopAll();
++  await fake?.close();
++  if (work) fs.rmSync(work, { recursive: true, force: true });
++});
++
++describe('normal mode with the plan connections (stand-ins, not real accounts)', () => {
++  test("not simulated; Claude uses the Claude Code sign-in already on the computer; ChatGPT waits for this copy's own sign-in; Grok stays off", async () => {
++    await page.goto(base);
++    await askBox(page).waitFor();
++    assert.equal(await page.locator('.b-sim').count(), 0, 'no "Simulated mode" bar');
++    assert.equal(await tile(page, 'Claude').getAttribute('aria-disabled'), null);
++    assert.match(await tile(page, 'Claude').innerText(), /Claude plan/);
++    for (const n of ['ChatGPT', 'Grok']) {
++      assert.equal(await tile(page, n).getAttribute('aria-disabled'), 'true', `${n} is not available yet`);
++      assert.match(await tile(page, n).innerText(), /Not connected/);
++    }
++    // The ask form says what the models can't do.
++    assert.match(await page.locator('.b-nolive').innerText(), /^No live web search: Round Table gives the models no access to the web, links or live charts\./);
++    assert.equal(chatgptRuns().length, 0);
++    assert.equal(claudeRuns().length, 0);
++  });
++
++  test('ChatGPT: "Continue with ChatGPT" in Settings opens the (stand-in) OpenAI page in a new tab; after approval the card says Connected', async () => {
++    await page.getByRole('button', { name: 'Settings', exact: true }).click();
++    const dialog = page.getByRole('dialog', { name: 'Council settings' });
++    await dialog.waitFor();
++    const card = dialog.getByRole('region', { name: 'ChatGPT plan' });
++    assert.match(await card.innerText(), /Sign-in required/);
++    const popup = page.waitForEvent('popup');
++    await card.getByRole('button', { name: 'Continue with ChatGPT' }).click();
++    const tab = await popup;
++    // The tab goes to the stand-in's authorize page, which approves at once and returns to Round Table's loopback callback.
++    await tab.waitForURL(/^http:\/\/127\.0\.0\.1:\d+\/callback\?/, { timeout: 20_000 });
++    await card.getByText('Connected', { exact: true }).waitFor({ timeout: 20_000 });
++    const authorize = fake.seen.authorize.at(-1);
++    assert.equal(authorize.get('client_id'), 'dynamic_agent_client');
++    assert.match(authorize.get('scope'), /chatgpt\.tokens\.use\.direct/);
++    assert.match(authorize.get('redirect_uri'), /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
++    await tab.close();
++    await page.keyboard.press('Escape');
++    await dialog.waitFor({ state: 'detached' });
++    assert.equal(await tile(page, 'ChatGPT').getAttribute('aria-disabled'), null);
++    assert.match(await tile(page, 'ChatGPT').innerText(), /ChatGPT plan/);
++  });
++
++  test('independent answers: ChatGPT and Claude each answer on their plan; Details says so; no paid key, no tools', async () => {
++    await askBox(page).fill('RC check: should a four-person team use SQLite or Postgres?');
++    assert.match(await askSummary(page).innerText(), /^2 requests: ChatGPT and Claude\b/);
++    assert.equal(await page.locator('.b-askbar .b-paidbox').count(), 0, 'no paid-API warning');
++    await askButton(page).click();
++    await page.getByRole('tab', { name: /^Answers/, selected: true }).waitFor();
++    await waitIdle(page);
++    conversation = new URL(page.url()).searchParams.get('t');
++    const answers = await answersOf(conversation);
++    assert.deepEqual(
++      answers.map((m) => [m.participantId, m.mode, m.status, m.billing, m.content]),
++      [
++        ['openai', 'independent', 'finished', 'plan', 'Hello from ChatGPT.'],
++        ['claude', 'independent', 'finished', 'plan', 'Hello from Claude.'],
++      ],
++    );
++    assert.equal(answers[0].modelId, 'gpt-5.5-sol', 'the model the ChatGPT plan offered');
++    assert.equal(answers[1].modelId, 'claude-opus-4-7', 'the model Claude Code reported');
++    const details = page.locator('details', { hasText: 'Details: what was sent to ChatGPT' }).first();
++    await details.locator('summary').click();
++    assert.match(await details.innerText(), /Paid by\s*Your ChatGPT plan \(counts toward its usage limits\)/);
++    assert.equal(chatgptRuns().length, 1);
++    assert.equal(claudeRuns().length, 1);
++    noPaidNoTools();
++  });
++
++  test('a follow-up goes only to Claude, on the Claude plan', async () => {
++    await page.getByRole('button', { name: 'Follow up with Claude about this answer' }).click();
++    await page.keyboard.type('And how would we back it up?');
++    await page.keyboard.press('Control+Enter');
++    await page.getByRole('tab', { name: /^Follow-ups/, selected: true }).waitFor();
++    await waitIdle(page);
++    assert.match(await page.locator('.b-exchange').last().innerText(), /Hello from Claude\./);
++    assert.equal(claudeRuns().length, 2);
++    assert.equal(chatgptRuns().length, 1, 'ChatGPT was not asked');
++    noPaidNoTools();
++  });
++
++  test('Debate, Synthesize, Consensus, Red Team and Final Verdict run on the plans, with the Chairman on the ChatGPT plan', async () => {
++    await page.getByRole('tab', { name: /^Combine/ }).click();
++    const expected = [
++      ['Debate', 2, 1, 1],
++      ['Synthesize', 1, 1, 0],
++      ['Consensus', 1, 1, 0],
++      ['Red Team', 2, 1, 1],
++      ['Final Verdict', 1, 1, 0],
++    ];
++    for (const [label, requests, chatgpt, claude] of expected) {
++      const card = page.getByRole('region', { name: new RegExp(`^${label}`) });
++      assert.match(await card.innerText(), new RegExp(`${requests} requests?\\.`), `${label}: ${requests} request(s)`);
++      assert.equal(await card.locator('.b-paidbox').count(), 0, `${label}: no paid-API warning`);
++      const before = [chatgptRuns().length, claudeRuns().length];
++      await card.getByRole('button', { name: `Run ${label}` }).click();
++      await page.waitForFunction(() => !!document.querySelector('.b-runbar'), null, { timeout: 10_000 }).catch(() => undefined);
++      await waitIdle(page);
++      assert.deepEqual([chatgptRuns().length - before[0], claudeRuns().length - before[1]], [chatgpt, claude], `${label}: who was asked`);
++    }
++    const results = (await answersOf(conversation)).filter((m) => ['debate', 'synthesis', 'consensus', 'redteam', 'verdict'].includes(m.mode));
++    assert.deepEqual(
++      results.map((m) => [m.mode, m.participantId, m.status, m.billing]),
++      [
++        ['debate', 'openai', 'finished', 'plan'],
++        ['debate', 'claude', 'finished', 'plan'],
++        ['synthesis', 'openai', 'finished', 'plan'],
++        ['consensus', 'openai', 'finished', 'plan'],
++        ['redteam', 'openai', 'finished', 'plan'],
++        ['redteam', 'claude', 'finished', 'plan'],
++        ['verdict', 'openai', 'finished', 'plan'],
++      ],
++    );
++    noPaidNoTools();
++  });
++
++  test('Stop: a Claude answer that is still arriving is stopped, its Claude Code process ends, and what arrived is kept', async () => {
++    fs.writeFileSync(modeFile, 'slow'); // the stand-in writes a few words, then waits 30 s
++    await pick(page, ['Claude']);
++    await askBox(page).fill('RC check: a long answer to stop');
++    assert.match(await askSummary(page).innerText(), /^1 request: Claude\./);
++    const before = claudeRuns().length;
++    await askButton(page).click();
++    // Wait until Claude Code is running and its first words are on screen.
++    for (let i = 0; i < 200 && claudeRuns().length === before; i++) await sleep(100);
++    await page.waitForFunction(() => document.body.innerText.includes('Thinking about it'), null, { timeout: 20_000 });
++    await page.getByRole('button', { name: /^Stop$/ }).click();
++    await waitIdle(page, 20_000);
++    const run = claudeRuns().at(-1);
++    assert.equal(claudeRuns().length, before + 1);
++    for (let i = 0; i < 40 && alive(run.pid); i++) await sleep(100);
++    assert.equal(alive(run.pid), false, 'the Claude Code process was ended');
++    assert.equal(calls().some((c) => c.event === 'not-stopped'), false, 'it did not finish after Stop');
++    const stopped = (await answersOf(conversation)).at(-1);
++    assert.deepEqual([stopped.participantId, stopped.status, stopped.billing], ['claude', 'cancelled', 'plan']);
++    assert.match(stopped.content, /Thinking about it/);
++  });
++
++  test('Retry: the stopped answer is asked again, 1 request on the Claude plan, without a paid-API warning', async () => {
++    fs.writeFileSync(modeFile, 'ok');
++    const retry = page.getByRole('button', { name: /^Retry Claude/ }).first();
++    await retry.waitFor();
++    const note = await page.locator('.b-failbox').first().innerText();
++    assert.match(note, /1 request, on your Claude plan/);
++    assert.doesNotMatch(note, /Paid API/);
++    const before = claudeRuns().length;
++    await retry.click();
++    await waitIdle(page);
++    const retried = (await answersOf(conversation)).at(-1);
++    assert.deepEqual([retried.participantId, retried.status, retried.billing, retried.content], ['claude', 'finished', 'plan', 'Hello from Claude.']);
++    assert.equal(claudeRuns().length, before + 1);
++    noPaidNoTools();
++  });
++
++  test('no paid fallback: when the ChatGPT plan reports its limit, the answer fails with the reason and nothing goes to the saved API key', async () => {
++    fake.modes.responses = 'limit';
++    await pick(page, ['ChatGPT']);
++    await askBox(page).fill('RC check: what if the plan limit is reached?');
++    assert.match(await askSummary(page).innerText(), /^1 request: ChatGPT\./);
++    const before = chatgptRuns().length;
++    await askButton(page).click();
++    await waitIdle(page);
++    const failed = (await answersOf(conversation)).at(-1);
++    assert.deepEqual([failed.participantId, failed.status, failed.billing], ['openai', 'error', 'plan']);
++    assert.match(failed.error, /usage limit/i);
++    assert.equal(chatgptRuns().length, before + 1, 'one plan request, and no second attempt anywhere');
++    noPaidNoTools();
++    // The seat is still on its plan.
++    const { settings } = await (await fetch(`${base}api/settings`)).json();
++    assert.deepEqual(settings.participants.map((p) => [p.id, p.billing]), [['openai', 'plan'], ['claude', 'plan'], ['grok', 'plan']]);
++    fake.modes.responses = 'ok';
++  });
++});
+diff --git a/tests/e2e/harness.mjs b/tests/e2e/harness.mjs
+index ad26a13..44abcd6 100644
+--- a/tests/e2e/harness.mjs
++++ b/tests/e2e/harness.mjs
+@@ -28,12 +28,26 @@ const freePort = () =>
+     });
+   });
+ 
++/** Settings a test may point at a stand-in: a program in a throwaway folder, or a service on 127.0.0.1. */
++const STAND_INS = {
++  ROUND_TABLE_CLAUDE_PATH: 'program',
++  ROUND_TABLE_GROK_PATH: 'program',
++  ROUND_TABLE_CHATGPT_AUTH_BASE: 'service',
++  ROUND_TABLE_CHATGPT_API_BASE: 'service',
++  ROUND_TABLE_OPENAI_BASE_URL: 'service',
++  ROUND_TABLE_ANTHROPIC_BASE_URL: 'service',
++  ROUND_TABLE_XAI_BASE_URL: 'service',
++};
++
+ /**
+  * Start Round Table on a free port: `mock` = simulated answers; otherwise a
+  * fresh install with nothing connected. `env` adds simulated-mode options
+  * (ROUND_TABLE_MOCK_LONG, ROUND_TABLE_MOCK_SPEED, ROUND_TABLE_MOCK_UNAVAILABLE).
++ * `standIns` (normal mode only) points connections at stand-ins instead of
++ * nowhere: only programs in a throwaway temporary folder and services on
++ * 127.0.0.1 are accepted, so a test can still never reach a real account.
+  */
+-export async function startServer({ mock, env: extra = {} }) {
++export async function startServer({ mock, env: extra = {}, standIns = null }) {
+   if (!fs.existsSync(path.join(ROOT, '.next', 'BUILD_ID'))) throw new Error('No production build found. Run `npm run build` first.');
+   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-e2e-'));
+   const port = await freePort();
+@@ -46,6 +60,15 @@ export async function startServer({ mock, env: extra = {} }) {
+   env.ROUND_TABLE_GROK_PATH = path.join(dataDir, 'no-grok-here');
+   env.ROUND_TABLE_CHATGPT_AUTH_BASE = 'http://127.0.0.1:9';
+   env.ROUND_TABLE_CHATGPT_API_BASE = 'http://127.0.0.1:9/v1';
++  if (standIns) {
++    if (mock) throw new Error('Stand-ins are for normal (not simulated) mode.');
++    for (const [k, v] of Object.entries(standIns)) {
++      const kind = STAND_INS[k];
++      const ok = kind === 'program' ? path.resolve(v).startsWith(os.tmpdir() + path.sep) : kind === 'service' && /^http:\/\/127\.0\.0\.1:\d+(\/|$)/.test(v);
++      if (!ok) throw new Error(`Not a stand-in: ${k}=${v}`);
++      env[k] = v;
++    }
++  }
+   const child = spawn(process.execPath, [require.resolve('next/dist/bin/next'), 'start', '-H', '127.0.0.1', '-p', String(port)], {
+     cwd: ROOT,
+     env,
+diff --git a/tests/fixtures/fake-claude.mjs b/tests/fixtures/fake-claude.mjs
+index ad23333..6442249 100644
+--- a/tests/fixtures/fake-claude.mjs
++++ b/tests/fixtures/fake-claude.mjs
+@@ -11,7 +11,9 @@
+ import fs from 'node:fs';
+ 
+ const args = process.argv.slice(2);
+-const mode = process.env.FAKE_CLAUDE_MODE || 'ok';
++// FAKE_CLAUDE_MODE_FILE (if it exists) wins, so a running test can change how the next run behaves.
++const modeFile = process.env.FAKE_CLAUDE_MODE_FILE;
++const mode = (modeFile && fs.existsSync(modeFile) ? fs.readFileSync(modeFile, 'utf8').trim() : '') || process.env.FAKE_CLAUDE_MODE || 'ok';
+ // A sign-in finished by the fake login (FAKE_CLAUDE_AUTH_FILE) wins over FAKE_CLAUDE_AUTH.
+ const authFile = process.env.FAKE_CLAUDE_AUTH_FILE;
+ const auth = (authFile && fs.existsSync(authFile) ? fs.readFileSync(authFile, 'utf8').trim() : '') || process.env.FAKE_CLAUDE_AUTH || 'max';
+diff --git a/tests/rc-candidate.test.ts b/tests/rc-candidate.test.ts
+new file mode 100644
+index 0000000..326b2f7
+--- /dev/null
++++ b/tests/rc-candidate.test.ts
+@@ -0,0 +1,153 @@
++/**
++ * 1.5.0 release candidate: the guarantees the test copy is handed out with.
++ *   1. `npm run rc` starts normal mode (never simulated) with its own fresh
++ *      data folder and port, and without API keys from the environment;
++ *      the simulated demo stays a separate launcher, folder and port.
++ *   2. No request gives a model tools: no web search, browsing or files.
++ *      The ask form says so.
++ *   3. Gemini and DeepSeek are not connected anywhere: no seat, provider,
++ *      logo or screen mentions them, and @Gemini is refused.
++ * No server is started and nothing is sent.
++ */
++import fs from 'node:fs';
++import path from 'node:path';
++import { describe, expect, it } from 'vitest';
++// @ts-expect-error -- plain JavaScript launcher module, checked here as it is shipped
++import { DEMO, INSTALLED, RC_DATA_FOLDER, RC_PORT, rcEnvironment, rcPort } from '../scripts/rc-env.mjs';
++import { NO_LIVE_ACCESS } from '../src/lib/client/scope';
++import { ChatGPTPlanProvider } from '../src/lib/connections/chatgpt';
++import { DEFAULT_SETTINGS, normalizeSettings } from '../src/lib/council/defaults';
++import { planMessageTurn, PlanError } from '../src/lib/orchestration/plan';
++import { AnthropicProvider } from '../src/lib/providers/anthropic';
++import { PROVIDER_CATALOG } from '../src/lib/providers/catalog';
++import { OpenAIProvider, XAIProvider } from '../src/lib/providers/responses';
++import type { GenerateRequest } from '../src/lib/providers/types';
++
++const ROOT = path.resolve(__dirname, '..');
++const read = (p: string) => fs.readFileSync(path.join(ROOT, p), 'utf8');
++const filesUnder = (dir: string): string[] =>
++  fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesUnder(path.join(dir, e.name)) : [path.join(dir, e.name)]));
++
++describe('1. the test copy runs real connections, apart from the installed app and the demo', () => {
++  const current = {
++    PATH: '/usr/bin',
++    HOME: '/Users/me',
++    ROUND_TABLE_MOCK: '1',
++    ROUND_TABLE_MOCK_LONG: '1',
++    ROUND_TABLE_MOCK_UNAVAILABLE: 'grok',
++    ROUND_TABLE_DATA_DIR: '/Users/me/round-table-1.4.3/data',
++    ROUND_TABLE_DB_PATH: '/Users/me/round-table-1.4.3/data/round-table.db',
++    ROUND_TABLE_CHATGPT_AUTH_BASE: 'http://127.0.0.1:9',
++    ROUND_TABLE_CHATGPT_API_BASE: 'http://127.0.0.1:9/v1',
++    ROUND_TABLE_OPENAI_BASE_URL: 'http://example.test',
++    ROUND_TABLE_ALLOWED_HOSTS: 'my-mac.local',
++    ROUND_TABLE_CLAUDE_PATH: '/opt/claude/bin/claude',
++    ROUND_TABLE_GROK_PATH: '/opt/grok/bin/grok',
++    OPENAI_API_KEY: 'sk-never-used',
++    ANTHROPIC_API_KEY: 'sk-ant-never-used',
++    XAI_API_KEY: 'xai-never-used',
++    OPENAI_ORG_ID: 'org-x',
++  };
++
++  it('normal mode, its own fresh data folder, no API keys; only the locations of your own claude and grok programs are kept', () => {
++    const { env, dataDir, removed } = rcEnvironment(current, '/Users/me/round-table-1.5.0-rc.1');
++    expect(dataDir).toBe(path.join('/Users/me/round-table-1.5.0-rc.1', 'test-data'));
++    expect(env.ROUND_TABLE_DATA_DIR).toBe(dataDir);
++    expect(env.NODE_ENV).toBe('production');
++    for (const k of ['ROUND_TABLE_MOCK', 'ROUND_TABLE_MOCK_LONG', 'ROUND_TABLE_MOCK_UNAVAILABLE', 'ROUND_TABLE_DB_PATH', 'ROUND_TABLE_CHATGPT_AUTH_BASE', 'ROUND_TABLE_CHATGPT_API_BASE', 'ROUND_TABLE_OPENAI_BASE_URL', 'ROUND_TABLE_ALLOWED_HOSTS', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'XAI_API_KEY', 'OPENAI_ORG_ID']) {
++      expect(env, k).not.toHaveProperty(k);
++    }
++    expect(env).toMatchObject({ PATH: '/usr/bin', HOME: '/Users/me', ROUND_TABLE_CLAUDE_PATH: '/opt/claude/bin/claude', ROUND_TABLE_GROK_PATH: '/opt/grok/bin/grok' });
++    // The launcher reports names only, never values.
++    expect(removed).toContain('OPENAI_API_KEY');
++    expect(removed.join(' ')).not.toMatch(/sk-|xai-never/);
++    // The original environment is left as it was.
++    expect(current.ROUND_TABLE_MOCK).toBe('1');
++  });
++
++  it('its own port and folder, never those of the installed app or the simulated demo', () => {
++    expect(RC_PORT).toBe(3200);
++    expect(new Set([RC_PORT, INSTALLED.port, DEMO.port]).size).toBe(3);
++    expect(new Set([RC_DATA_FOLDER, INSTALLED.dataFolder, DEMO.dataFolder]).size).toBe(3);
++    expect(rcPort([])).toBe(3200);
++    expect(rcPort(['--port', '3300'])).toBe(3300);
++    expect(rcPort(['--port', 'nope'])).toBe(3200);
++    const launcher = read('scripts/rc.mjs');
++    expect(launcher).toMatch(/port === INSTALLED\.port \|\| port === DEMO\.port/); // refuses 3000 and 3100
++    expect(read('.gitignore')).toMatch(/^test-data\/$/m);
++  });
++
++  it('the demo stays simulated, in .demo-data on port 3100, and the test copy is a separate command', () => {
++    const demo = read('scripts/demo.mjs');
++    expect(demo).toMatch(/ROUND_TABLE_MOCK: '1'/);
++    expect(demo).toMatch(/'\.demo-data'/);
++    expect(demo).toMatch(/\|\| 3100;/);
++    const pkg = JSON.parse(read('package.json'));
++    expect(pkg.scripts.rc).toBe('node scripts/rc.mjs');
++    expect(pkg.scripts.demo).toBe('node scripts/demo.mjs');
++    expect(pkg.scripts.start).toBe('next start -H 127.0.0.1'); // unchanged for a later installation
++    expect(read('scripts/rc.mjs')).not.toMatch(/ROUND_TABLE_MOCK/);
++  });
++});
++
++describe('2. no live web search: no request gives a model tools', () => {
++  const req: GenerateRequest = { modelId: 'm', system: 'S', messages: [{ role: 'user', content: 'What is the latest price?' }], reasoningEffort: 'high', temperature: 0.5, maxOutputTokens: 500 };
++  const TOOLISH = /tool|web_search|search|browse|file_search|computer|mcp|plugin/i;
++
++  for (const [name, make] of [
++    ['ChatGPT plan', () => new ChatGPTPlanProvider()],
++    ['OpenAI API', () => new OpenAIProvider()],
++    ['xAI API', () => new XAIProvider()],
++    ['Anthropic API', () => new AnthropicProvider()],
++  ] as const) {
++    it(`${name}: the request has no tools field of any kind`, () => {
++      const body = make().buildBody(req);
++      for (const key of Object.keys(body)) expect(key, `${name} sends "${key}"`).not.toMatch(TOOLISH);
++      expect(JSON.stringify(body)).not.toMatch(/web_search|"tools"|tool_choice/);
++    });
++  }
++
++  it('Claude plan: Claude Code is started with no tools and no MCP servers (checked by running it in connection-cli.test.ts); the source keeps those switches', () => {
++    const src = read('src/lib/connections/claude-code.ts');
++    expect(src).toMatch(/'--tools', '',/);
++    expect(src).toMatch(/'--disallowedTools', 'mcp__\*'/);
++    expect(src).toMatch(/'--strict-mcp-config'/);
++    expect(src).toMatch(/'--max-turns', '1'/);
++  });
++
++  it('Grok (experimental, off by default): every tool permission request is declined', () => {
++    expect(normalizeSettings(DEFAULT_SETTINGS).experimental?.grokBuild).toBe(false);
++    expect(read('src/lib/connections/grok-build.ts')).toMatch(/Decline every tool permission/);
++  });
++
++  it('the ask form says so, in both its new-conversation and same-conversation forms', () => {
++    expect(NO_LIVE_ACCESS).toMatch(/^No live web search/);
++    expect(NO_LIVE_ACCESS).toMatch(/web, links or live charts/);
++    const form = read('src/components/b/AskForm.tsx');
++    expect(form).toMatch(/<span className="b-nolive">\{NO_LIVE_ACCESS\}<\/span>/);
++  });
++});
++
++describe('3. Gemini and DeepSeek are not connected anywhere', () => {
++  it('no seat, provider or model for them', () => {
++    expect(normalizeSettings(DEFAULT_SETTINGS).participants.map((p) => p.id)).toEqual(['openai', 'claude', 'grok']);
++    expect(Object.keys(PROVIDER_CATALOG).sort()).toEqual(['anthropic', 'openai', 'xai']);
++    expect(JSON.stringify(PROVIDER_CATALOG)).not.toMatch(/gemini|deepseek/i);
++  });
++
++  it('no screen, logo or placeholder mentions them', () => {
++    const shipped = [...filesUnder('src/components'), ...filesUnder('src/app'), ...filesUnder('src/hooks'), ...filesUnder('src/lib/client'), ...filesUnder('public')];
++    expect(shipped.length).toBeGreaterThan(20);
++    for (const f of shipped) {
++      expect(f, f).not.toMatch(/gemini|deepseek/i);
++      if (/\.(tsx?|css|svg|json|html)$/.test(f)) expect(read(f), f).not.toMatch(/gemini|deepseek/i);
++    }
++  });
++
++  it('@Gemini or @DeepSeek is refused, never sent anywhere', () => {
++    const s = normalizeSettings(DEFAULT_SETTINGS);
++    for (const handle of ['@Gemini', '@DeepSeek']) {
++      expect(() => planMessageTurn({ text: `${handle} what do you think?`, messages: [], settings: s })).toThrow(PlanError);
++    }
++  });
++});
+-- 
+2.43.0
+
